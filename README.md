@@ -2,6 +2,8 @@
 
 Minimalist monochrome screen-time & activity tracker for Windows — smart media AFK bypass, hourly timeline, categories, and CSV export.
 
+![monotrack screenshot](assets/screenshot.png)
+
 ## Features
 
 - **Automatic Activity & Browser Tracking**: 1-second foreground window tracking with friendly app names, browser website/sub-activity detection, 6 monochrome categories (`Games`, `Dev`, `Browser`, `Social`, `Media`, `System`), custom category overrides, and an ignored system-process list.
