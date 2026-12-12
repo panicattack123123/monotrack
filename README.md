@@ -13,7 +13,7 @@ Minimalist monochrome screen-time & activity tracker for Windows — smart media
   - **Apps**: Aggregated usage across Today, 7 days, 30 days, and All time with search, category filters, 7-day sparklines, and expandable sub-activities.
   - **Week & Activity**: Multi-day summaries and activity history.
 - **Offline-First & CSV Export**: Atomic local JSON persistence and one-click CSV export.
-- **Native Tray App**: Borderless monochrome glass UI (`eframe`/`egui` + DWM styling), single-instance guard, pause/resume toggle, `--minimized` launch flag, and Windows autostart toggle.
+- **Native Tray App**: Borderless monochrome glass UI (`eframe`/`egui` + DWM styling), bilingual English/Russian UI (live switcher + tray menu), single-instance guard, pause/resume toggle, `--minimized` launch flag, and Windows autostart toggle.
 
 ## Download
 
@@ -38,7 +38,7 @@ The compiled binary will be at `target/release/monotrack.exe`.
 ## Notes
 
 - Designed for Windows 10/11.
-- Current in-app UI labels are in Russian.
+- Supports English and Russian UI (auto-detected from Windows language on first launch, with instant switching in Settings).
 
 ## mono suite
 
