@@ -1,0 +1,647 @@
+use chrono::{Days, Local, NaiveDate, Timelike};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Category {
+    Games,
+    Browser,
+    Social,
+    Dev,
+    Media,
+    System,
+}
+
+impl Category {
+    pub const ALL: [Category; 6] = [
+        Category::Games,
+        Category::Browser,
+        Category::Social,
+        Category::Dev,
+        Category::Media,
+        Category::System,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Category::Games => "Игры",
+            Category::Browser => "Браузер",
+            Category::Social => "Общение",
+            Category::Dev => "Код",
+            Category::Media => "Медиа",
+            Category::System => "Система",
+        }
+    }
+
+    pub fn shade(&self) -> [u8; 3] {
+        match self {
+            Category::Games => [250, 250, 250],   // Pure white (#FAFAFA)
+            Category::Dev => [212, 212, 216],     // Zinc 300 (#D4D4D8)
+            Category::Browser => [161, 161, 170], // Zinc 400 (#A1A1AA)
+            Category::Social => [113, 113, 122],  // Zinc 500 (#71717A)
+            Category::Media => [82, 82, 91],      // Zinc 600 (#52525B)
+            Category::System => [56, 56, 63],     // Zinc 700 (#38383F)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppEntry {
+    pub display_name: String,
+    pub category: Option<Category>,
+    pub seconds: u64,
+    #[serde(default)]
+    pub sub_activities: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DayStats {
+    pub total_seconds: u64,
+    pub media_afk_seconds: u64,
+    pub hourly_seconds: [u64; 24],
+    #[serde(default)]
+    pub hourly_top_app: [String; 24],
+    pub apps: BTreeMap<String, AppEntry>,
+    pub longest_session_secs: u64,
+    pub first_active_min: Option<u16>,
+    pub last_active_min: Option<u16>,
+}
+
+impl Default for DayStats {
+    fn default() -> Self {
+        Self {
+            total_seconds: 0,
+            media_afk_seconds: 0,
+            hourly_seconds: [0; 24],
+            hourly_top_app: std::array::from_fn(|_| String::new()),
+            apps: BTreeMap::new(),
+            longest_session_secs: 0,
+            first_active_min: None,
+            last_active_min: None,
+        }
+    }
+}
+
+fn default_ignored_apps() -> BTreeSet<String> {
+    [
+        "searchhost.exe",
+        "shellhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "lockapp.exe",
+        "textinputhost.exe",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerSettings {
+    pub afk_timeout_secs: u64,
+    pub media_afk_bypass: bool,
+    #[serde(default)]
+    pub category_overrides: BTreeMap<String, Category>,
+    #[serde(default = "default_ignored_apps")]
+    pub ignored_apps: BTreeSet<String>,
+    /// Optional soft daily target in minutes (0 = disabled)
+    #[serde(default)]
+    pub daily_goal_mins: u32,
+}
+
+impl Default for TrackerSettings {
+    fn default() -> Self {
+        Self {
+            afk_timeout_secs: 300,
+            media_afk_bypass: true,
+            category_overrides: BTreeMap::new(),
+            ignored_apps: default_ignored_apps(),
+            daily_goal_mins: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackerData {
+    pub days: BTreeMap<String, DayStats>,
+    pub settings: TrackerSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveStatus {
+    Active,
+    WatchingMedia,
+    Afk,
+    Paused,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSnapshot {
+    pub status: LiveStatus,
+    pub current_exe: String,
+    pub current_app_display: String,
+    pub current_sub: Option<String>,
+    pub current_category: Category,
+    pub current_session_secs: u64,
+    pub idle_secs: u64,
+    pub audio_playing: bool,
+}
+
+impl Default for LiveSnapshot {
+    fn default() -> Self {
+        Self {
+            status: LiveStatus::Active,
+            current_exe: String::new(),
+            current_app_display: "—".to_string(),
+            current_sub: None,
+            current_category: Category::System,
+            current_session_secs: 0,
+            idle_secs: 0,
+            audio_playing: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AggregatedApp {
+    pub exe: String,
+    pub display_name: String,
+    pub category: Category,
+    pub total_seconds: u64,
+    pub today_seconds: u64,
+    pub days_used: u32,
+    pub last_7_days: [u64; 7],
+    pub sub_activities: BTreeMap<String, u64>,
+}
+
+impl TrackerData {
+    pub fn data_dir() -> PathBuf {
+        let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(base).join("monotrack")
+    }
+
+    pub fn data_file() -> PathBuf {
+        Self::data_dir().join("data.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::data_file();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<TrackerData>(&content) {
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let dir = Self::data_dir();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let final_path = Self::data_file();
+        let tmp_path = dir.join("data.json.tmp");
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
+        fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn export_csv(&self) -> Result<PathBuf, String> {
+        let dir = Self::data_dir();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let out_path = dir.join(format!(
+            "monotrack_export_{}.csv",
+            Local::now().format("%Y-%m-%d_%H%M")
+        ));
+        let mut out = String::from("date,exe,app_name,category,seconds,minutes\n");
+        for (date, day) in &self.days {
+            for (exe, entry) in &day.apps {
+                let cat = classify_app(exe, &self.settings.category_overrides).label();
+                let safe_name = entry.display_name.replace(',', " ");
+                out.push_str(&format!(
+                    "{},{},{},{},{},{:.1}\n",
+                    date,
+                    exe,
+                    safe_name,
+                    cat,
+                    entry.seconds,
+                    entry.seconds as f64 / 60.0
+                ));
+            }
+        }
+        fs::write(&out_path, out).map_err(|e| e.to_string())?;
+        Ok(out_path)
+    }
+
+    pub fn today_key() -> String {
+        Local::now().format("%Y-%m-%d").to_string()
+    }
+
+    pub fn today_total_seconds(&self) -> u64 {
+        self.days
+            .get(&Self::today_key())
+            .map(|d| d.total_seconds)
+            .unwrap_or(0)
+    }
+
+    pub fn record_tick(
+        &mut self,
+        exe: &str,
+        display_name: &str,
+        category: Category,
+        sub_activity: Option<&str>,
+        is_media_afk: bool,
+        current_session_secs: u64,
+    ) {
+        let now = Local::now();
+        let key = now.format("%Y-%m-%d").to_string();
+        let hour = now.hour() as usize;
+        let minute_of_day = (now.hour() * 60 + now.minute()) as u16;
+
+        let day = self.days.entry(key).or_default();
+        day.total_seconds += 1;
+        if is_media_afk {
+            day.media_afk_seconds += 1;
+        }
+        if hour < 24 {
+            day.hourly_seconds[hour] += 1;
+            if day.hourly_top_app[hour].is_empty() || day.hourly_seconds[hour] % 15 == 0 {
+                day.hourly_top_app[hour] = display_name.to_string();
+            }
+        }
+
+        if day.first_active_min.is_none() {
+            day.first_active_min = Some(minute_of_day);
+        }
+        day.last_active_min = Some(minute_of_day);
+
+        if current_session_secs > day.longest_session_secs {
+            day.longest_session_secs = current_session_secs;
+        }
+
+        let app = day
+            .apps
+            .entry(exe.to_string())
+            .or_insert_with(|| AppEntry {
+                display_name: display_name.to_string(),
+                category: Some(category),
+                seconds: 0,
+                sub_activities: BTreeMap::new(),
+            });
+        app.display_name = display_name.to_string();
+        app.category = Some(category);
+        app.seconds += 1;
+
+        if let Some(sub) = sub_activity {
+            if !sub.is_empty() {
+                *app.sub_activities.entry(sub.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    pub fn streak_days(&self) -> u32 {
+        let today = Local::now().date_naive();
+        let mut streak = 0u32;
+        let mut d = today;
+
+        let today_secs = self
+            .days
+            .get(&today.format("%Y-%m-%d").to_string())
+            .map(|x| x.total_seconds)
+            .unwrap_or(0);
+        if today_secs < 60 {
+            if let Some(prev) = today.pred_opt() {
+                d = prev;
+            }
+        }
+
+        while let Some(day) = self.days.get(&d.format("%Y-%m-%d").to_string()) {
+            if day.total_seconds >= 60 {
+                streak += 1;
+                if let Some(prev) = d.pred_opt() {
+                    d = prev;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        streak
+    }
+
+    pub fn last_n_days(&self, n: usize) -> Vec<(NaiveDate, String, u64)> {
+        let today = Local::now().date_naive();
+        let mut res = Vec::with_capacity(n);
+        for i in (0..n).rev() {
+            if let Some(d) = today.checked_sub_days(Days::new(i as u64)) {
+                let key = d.format("%Y-%m-%d").to_string();
+                let secs = self.days.get(&key).map(|x| x.total_seconds).unwrap_or(0);
+                res.push((d, key, secs));
+            }
+        }
+        res
+    }
+
+    /// Aggregates per-app time across `last_days` (None = all time), skipping ignored apps unless `include_ignored`.
+    pub fn aggregate_apps(&self, last_days: Option<usize>, include_ignored: bool) -> Vec<AggregatedApp> {
+        let today = Local::now().date_naive();
+        let today_key = Self::today_key();
+        let cutoff = last_days.and_then(|n| today.checked_sub_days(Days::new(n.saturating_sub(1) as u64)));
+
+        // Precompute last 7 day keys for sparklines
+        let mut spark_keys = Vec::with_capacity(7);
+        for i in (0..7).rev() {
+            if let Some(d) = today.checked_sub_days(Days::new(i as u64)) {
+                spark_keys.push(d.format("%Y-%m-%d").to_string());
+            }
+        }
+
+        let mut map: BTreeMap<String, AggregatedApp> = BTreeMap::new();
+
+        for (date_key, day) in &self.days {
+            if let Some(cut) = cutoff {
+                if let Ok(parsed) = NaiveDate::parse_from_str(date_key, "%Y-%m-%d") {
+                    if parsed < cut {
+                        continue;
+                    }
+                }
+            }
+
+            let spark_idx = spark_keys.iter().position(|k| k == date_key);
+
+            for (exe, app) in &day.apps {
+                if !include_ignored && self.settings.ignored_apps.contains(exe) {
+                    continue;
+                }
+                let cat = classify_app(exe, &self.settings.category_overrides);
+                let entry = map.entry(exe.clone()).or_insert_with(|| AggregatedApp {
+                    exe: exe.clone(),
+                    display_name: app.display_name.clone(),
+                    category: cat,
+                    total_seconds: 0,
+                    today_seconds: 0,
+                    days_used: 0,
+                    last_7_days: [0; 7],
+                    sub_activities: BTreeMap::new(),
+                });
+                entry.display_name = app.display_name.clone();
+                entry.category = cat;
+                entry.total_seconds += app.seconds;
+                if app.seconds > 0 {
+                    entry.days_used += 1;
+                }
+                if date_key == &today_key {
+                    entry.today_seconds += app.seconds;
+                }
+                if let Some(idx) = spark_idx {
+                    entry.last_7_days[idx] += app.seconds;
+                }
+                for (sub, &s) in &app.sub_activities {
+                    *entry.sub_activities.entry(sub.clone()).or_insert(0) += s;
+                }
+            }
+        }
+
+        let mut list: Vec<AggregatedApp> = map.into_values().filter(|a| a.total_seconds > 0).collect();
+        list.sort_by(|a, b| b.total_seconds.cmp(&a.total_seconds));
+        list
+    }
+}
+
+pub fn friendly_app_name(exe: &str, title: &str) -> String {
+    let e = exe.to_lowercase();
+    match e.as_str() {
+        "firefox.exe" => "Firefox".into(),
+        "msedge.exe" => "Edge".into(),
+        "chrome.exe" => "Chrome".into(),
+        "zen.exe" => "Zen Browser".into(),
+        "discord.exe" => "Discord".into(),
+        "telegram.exe" => "Telegram".into(),
+        "spotify.exe" => "Spotify".into(),
+        "spofy.exe" | "spofy-core.exe" => "Spofy".into(),
+        "mpc-be64.exe" | "mpc-be.exe" => "MPC-BE".into(),
+        "jellyfinmediaplayer.exe" | "jellyfin.exe" => "Jellyfin".into(),
+        "steam.exe" | "steamwebhelper.exe" => "Steam".into(),
+        "cs2.exe" => "Counter-Strike 2".into(),
+        "dota2.exe" => "Dota 2".into(),
+        "project8.exe" | "deadlock.exe" => "Deadlock".into(),
+        "shadps4.exe" | "bloodborne.exe" => "Bloodborne".into(),
+        "terraria.exe" => "Terraria".into(),
+        "robloxplayerbeta.exe" => "Roblox".into(),
+        "robloxstudiobeta.exe" => "Roblox Studio".into(),
+        "antigravity.exe" => "Antigravity".into(),
+        "code.exe" => "VS Code".into(),
+        "windowsterminal.exe" | "wt.exe" => "Terminal".into(),
+        "powershell.exe" | "pwsh.exe" => "PowerShell".into(),
+        "rustyfiles.exe" => "rustyfiles".into(),
+        "explorer.exe" => "Проводник".into(),
+        "qbittorrent.exe" => "qBittorrent".into(),
+        "sharex.exe" => "ShareX".into(),
+        "everything.exe" => "Everything".into(),
+        "happ.exe" => "Happ VPN".into(),
+        "windhawk.exe" => "Windhawk".into(),
+        "nitrosense.exe" => "NitroSense".into(),
+        "monotrack.exe" => "monotrack".into(),
+        "applicationframehost.exe" => {
+            if !title.is_empty() {
+                title.to_string()
+            } else {
+                "Windows App".into()
+            }
+        }
+        _ => {
+            let base = e.trim_end_matches(".exe");
+            let mut chars = base.chars();
+            match chars.next() {
+                None => "Unknown".into(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        }
+    }
+}
+
+pub fn classify_app(exe: &str, overrides: &BTreeMap<String, Category>) -> Category {
+    let e = exe.to_lowercase();
+    if let Some(&cat) = overrides.get(&e) {
+        return cat;
+    }
+    match e.as_str() {
+        "cs2.exe"
+        | "dota2.exe"
+        | "project8.exe"
+        | "deadlock.exe"
+        | "shadps4.exe"
+        | "bloodborne.exe"
+        | "terraria.exe"
+        | "robloxplayerbeta.exe"
+        | "steam.exe"
+        | "steamwebhelper.exe"
+        | "radminvpn.exe" => Category::Games,
+
+        "firefox.exe" | "msedge.exe" | "chrome.exe" | "zen.exe" | "opera.exe" | "brave.exe" => {
+            Category::Browser
+        }
+
+        "discord.exe" | "telegram.exe" | "vesktop.exe" => Category::Social,
+
+        "antigravity.exe"
+        | "code.exe"
+        | "windowsterminal.exe"
+        | "wt.exe"
+        | "powershell.exe"
+        | "pwsh.exe"
+        | "cmd.exe"
+        | "robloxstudiobeta.exe"
+        | "idea64.exe"
+        | "rustrover64.exe"
+        | "sublime_text.exe" => Category::Dev,
+
+        "spotify.exe"
+        | "spofy.exe"
+        | "mpc-be64.exe"
+        | "mpc-be.exe"
+        | "vlc.exe"
+        | "mpv.exe"
+        | "jellyfinmediaplayer.exe"
+        | "obs64.exe" => Category::Media,
+
+        _ => Category::System,
+    }
+}
+
+pub fn is_browser(exe: &str) -> bool {
+    matches!(
+        exe.to_lowercase().as_str(),
+        "firefox.exe" | "msedge.exe" | "chrome.exe" | "zen.exe" | "opera.exe" | "brave.exe"
+    )
+}
+
+pub fn is_media_app(exe: &str, title: &str) -> bool {
+    let e = exe.to_lowercase();
+    if matches!(
+        e.as_str(),
+        "mpc-be64.exe" | "mpc-be.exe" | "vlc.exe" | "mpv.exe" | "jellyfinmediaplayer.exe"
+    ) {
+        return true;
+    }
+    if is_browser(&e) {
+        let t = title.to_lowercase();
+        if t.contains("youtube")
+            || t.contains("twitch")
+            || t.contains("jellyfin")
+            || t.contains("кинопоиск")
+            || t.contains("kinopoisk")
+            || t.contains("netflix")
+            || t.contains("anime")
+            || t.contains("vk видео")
+            || t.contains("rutube")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn extract_browser_site(title: &str) -> Option<String> {
+    if title.is_empty() {
+        return None;
+    }
+    let t = title.to_lowercase();
+    let known = [
+        ("youtube", "YouTube"),
+        ("twitch", "Twitch"),
+        ("github", "GitHub"),
+        ("reddit", "Reddit"),
+        ("chatgpt", "ChatGPT"),
+        ("claude", "Claude"),
+        ("gemini", "Gemini"),
+        ("jellyfin", "Jellyfin"),
+        ("sonarr", "Sonarr"),
+        ("rutracker", "RuTracker"),
+        ("telegram", "Telegram Web"),
+        ("vk.com", "VK"),
+        ("вконтакте", "VK"),
+        ("кинопоиск", "Кинопоиск"),
+        ("kinopoisk", "Кинопоиск"),
+        ("shikimori", "Shikimori"),
+        ("animego", "AnimeGo"),
+        ("steam", "Steam Web"),
+        ("spotify", "Spotify Web"),
+        ("netflix", "Netflix"),
+        ("wikipedia", "Wikipedia"),
+        ("википедия", "Wikipedia"),
+        ("stackoverflow", "StackOverflow"),
+        ("stack overflow", "StackOverflow"),
+        ("x.com", "X / Twitter"),
+        ("twitter", "X / Twitter"),
+        ("notion", "Notion"),
+        ("figma", "Figma"),
+        ("google", "Google"),
+        ("яндекс", "Яндекс"),
+        ("ozon", "Ozon"),
+        ("wildberries", "Wildberries"),
+        ("avito", "Avito"),
+    ];
+    for (needle, label) in known {
+        if t.contains(needle) {
+            return Some(label.to_string());
+        }
+    }
+
+    let cleaned = title
+        .replace(" — Mozilla Firefox", "")
+        .replace(" - Mozilla Firefox", "")
+        .replace(" - Google Chrome", "")
+        .replace(" - Microsoft\u{200b} Edge", "")
+        .replace(" - Microsoft Edge", "")
+        .replace(" — Zen Browser", "");
+    let seg = cleaned
+        .rsplit(['—', '|', '-'])
+        .next()
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if seg.len() >= 2 && seg.len() <= 28 {
+        Some(seg.to_string())
+    } else {
+        Some("Другое".to_string())
+    }
+}
+
+/// Compact duration for KPIs and charts: "42с", "14м", "2ч 14м"
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{}с", secs);
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{}м", mins);
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if rem_mins == 0 {
+        format!("{}ч", hours)
+    } else {
+        format!("{}ч {}м", hours, rem_mins)
+    }
+}
+
+/// Exact duration for per-app rows so you see live ticking progress: "42с", "14м 22с", "2ч 14м"
+pub fn format_duration_precise(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{}с", secs);
+    }
+    let mins = secs / 60;
+    let rem_secs = secs % 60;
+    if mins < 60 {
+        return format!("{}м {:02}с", mins, rem_secs);
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    format!("{}ч {:02}м", hours, rem_mins)
+}
+
+pub fn format_minute_of_day(min: u16) -> String {
+    format!("{:02}:{:02}", min / 60, min % 60)
+}

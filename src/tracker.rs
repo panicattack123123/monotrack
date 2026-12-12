@@ -1,0 +1,153 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::model::{
+    classify_app, extract_browser_site, friendly_app_name, is_browser, is_media_app, LiveSnapshot,
+    LiveStatus, TrackerData,
+};
+use crate::win_api::{get_foreground_info, get_idle_seconds, AudioChecker};
+
+pub struct SharedState {
+    pub data: Mutex<TrackerData>,
+    pub live: Mutex<LiveSnapshot>,
+    pub paused: AtomicBool,
+    pub stop: AtomicBool,
+    pub dirty: AtomicBool,
+}
+
+impl SharedState {
+    pub fn new(data: TrackerData) -> Arc<Self> {
+        Arc::new(Self {
+            data: Mutex::new(data),
+            live: Mutex::new(LiveSnapshot::default()),
+            paused: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+        })
+    }
+
+    pub fn save_now(&self) {
+        if let Ok(data) = self.data.lock() {
+            let _ = data.save();
+            self.dirty.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn spawn_tracker(state: Arc<SharedState>) {
+    thread::spawn(move || {
+        let mut audio = AudioChecker::new();
+        let mut last_save = Instant::now();
+        let mut current_session_secs: u64 = 0;
+
+        while !state.stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_secs(1));
+
+            if state.stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            if state.paused.load(Ordering::Relaxed) {
+                current_session_secs = 0;
+                if let Ok(mut live) = state.live.lock() {
+                    live.status = LiveStatus::Paused;
+                    live.current_session_secs = 0;
+                }
+                continue;
+            }
+
+            let idle_secs = get_idle_seconds();
+            let fg = get_foreground_info();
+            let audio_playing = audio.is_audio_playing();
+
+            let (afk_timeout, media_bypass, overrides, ignored) = {
+                if let Ok(data) = state.data.lock() {
+                    (
+                        data.settings.afk_timeout_secs,
+                        data.settings.media_afk_bypass,
+                        data.settings.category_overrides.clone(),
+                        data.settings.ignored_apps.clone(),
+                    )
+                } else {
+                    (300, true, Default::default(), Default::default())
+                }
+            };
+
+            let (exe, title) = match fg {
+                Some(info) => (info.exe_name, info.window_title),
+                None => ("idle".to_string(), String::new()),
+            };
+
+            // Skip recording noisy ignored shell processes into stats, while keeping session alive
+            let is_ignored_proc = ignored.contains(&exe) || exe == "idle";
+
+            let display = friendly_app_name(&exe, &title);
+            let category = classify_app(&exe, &overrides);
+            let sub = if is_browser(&exe) {
+                extract_browser_site(&title)
+            } else {
+                None
+            };
+
+            let is_idle = idle_secs >= afk_timeout;
+            let media_active = media_bypass && (audio_playing || is_media_app(&exe, &title));
+
+            if is_idle && !media_active {
+                current_session_secs = 0;
+                if let Ok(mut live) = state.live.lock() {
+                    live.status = LiveStatus::Afk;
+                    live.current_exe = exe;
+                    live.current_app_display = display;
+                    live.current_sub = sub;
+                    live.current_category = category;
+                    live.current_session_secs = 0;
+                    live.idle_secs = idle_secs;
+                    live.audio_playing = audio_playing;
+                }
+            } else {
+                current_session_secs += 1;
+                let status = if is_idle && media_active {
+                    LiveStatus::WatchingMedia
+                } else {
+                    LiveStatus::Active
+                };
+
+                if !is_ignored_proc {
+                    if let Ok(mut data) = state.data.lock() {
+                        data.record_tick(
+                            &exe,
+                            &display,
+                            category,
+                            sub.as_deref(),
+                            status == LiveStatus::WatchingMedia,
+                            current_session_secs,
+                        );
+                        state.dirty.store(true, Ordering::Relaxed);
+                    }
+                }
+
+                if let Ok(mut live) = state.live.lock() {
+                    live.status = status;
+                    live.current_exe = exe;
+                    live.current_app_display = display;
+                    live.current_sub = sub;
+                    live.current_category = category;
+                    live.current_session_secs = current_session_secs;
+                    live.idle_secs = idle_secs;
+                    live.audio_playing = audio_playing;
+                }
+            }
+
+            if last_save.elapsed() >= Duration::from_secs(30)
+                && state.dirty.load(Ordering::Relaxed)
+            {
+                state.save_now();
+                last_save = Instant::now();
+            }
+        }
+
+        state.save_now();
+    });
+}
