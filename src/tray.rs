@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::i18n::Lang;
 use crate::win_api::{hide_hwnd, show_hwnd};
 
 pub enum TrayAction {
@@ -16,6 +17,10 @@ pub enum TrayAction {
 pub struct AppTray {
     tray: TrayIcon,
     rx: Receiver<TrayAction>,
+    item_open: MenuItem,
+    item_pause: MenuItem,
+    item_folder: MenuItem,
+    item_quit: MenuItem,
 }
 
 impl AppTray {
@@ -23,12 +28,17 @@ impl AppTray {
         ctx: egui::Context,
         visible_flag: Arc<AtomicBool>,
         hwnd: isize,
+        lang: Lang,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_open = MenuItem::new("Открыть monotrack", true, None);
-        let item_pause = MenuItem::new("Пауза / Продолжить", true, None);
-        let item_folder = MenuItem::new("Папка данных", true, None);
-        let item_quit = MenuItem::new("Выход", true, None);
+        let item_open = MenuItem::new(lang.pick("Открыть monotrack", "Open monotrack"), true, None);
+        let item_pause = MenuItem::new(
+            lang.pick("Пауза / Продолжить", "Pause / Resume"),
+            true,
+            None,
+        );
+        let item_folder = MenuItem::new(lang.pick("Папка данных", "Data folder"), true, None);
+        let item_quit = MenuItem::new(lang.pick("Выход", "Quit"), true, None);
 
         let id_open = item_open.id().clone();
         let id_pause = item_pause.id().clone();
@@ -46,7 +56,10 @@ impl AppTray {
         let icon = Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("monotrack — трекер времени")
+            .with_tooltip(lang.pick(
+                "monotrack — трекер времени",
+                "monotrack — screen-time tracker",
+            ))
             .with_icon(icon)
             .build()
             .map_err(|e| e.to_string())?;
@@ -96,7 +109,28 @@ impl AppTray {
             }
         }));
 
-        Ok(Self { tray, rx })
+        Ok(Self {
+            tray,
+            rx,
+            item_open,
+            item_pause,
+            item_folder,
+            item_quit,
+        })
+    }
+
+    pub fn set_lang(&self, lang: Lang) {
+        self.item_open
+            .set_text(lang.pick("Открыть monotrack", "Open monotrack"));
+        self.item_pause
+            .set_text(lang.pick("Пауза / Продолжить", "Pause / Resume"));
+        self.item_folder
+            .set_text(lang.pick("Папка данных", "Data folder"));
+        self.item_quit.set_text(lang.pick("Выход", "Quit"));
+        let _ = self.tray.set_tooltip(Some(lang.pick(
+            "monotrack — трекер времени",
+            "monotrack — screen-time tracker",
+        )));
     }
 
     pub fn set_tooltip(&self, text: &str) {

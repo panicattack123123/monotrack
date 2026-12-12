@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use chrono::{Days, Local, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,14 +25,14 @@ impl Category {
         Category::System,
     ];
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, lang: Lang) -> &'static str {
         match self {
-            Category::Games => "Игры",
-            Category::Browser => "Браузер",
-            Category::Social => "Общение",
-            Category::Dev => "Код",
-            Category::Media => "Медиа",
-            Category::System => "Система",
+            Category::Games => lang.pick("Игры", "Games"),
+            Category::Browser => lang.pick("Браузер", "Browser"),
+            Category::Social => lang.pick("Общение", "Social"),
+            Category::Dev => lang.pick("Код", "Dev"),
+            Category::Media => lang.pick("Медиа", "Media"),
+            Category::System => lang.pick("Система", "System"),
         }
     }
 
@@ -109,6 +110,8 @@ pub struct TrackerSettings {
     /// Optional soft daily target in minutes (0 = disabled)
     #[serde(default)]
     pub daily_goal_mins: u32,
+    #[serde(default)]
+    pub lang: Lang,
 }
 
 impl Default for TrackerSettings {
@@ -119,6 +122,7 @@ impl Default for TrackerSettings {
             category_overrides: BTreeMap::new(),
             ignored_apps: default_ignored_apps(),
             daily_goal_mins: 0,
+            lang: Lang::default(),
         }
     }
 }
@@ -217,7 +221,7 @@ impl TrackerData {
         let mut out = String::from("date,exe,app_name,category,seconds,minutes\n");
         for (date, day) in &self.days {
             for (exe, entry) in &day.apps {
-                let cat = classify_app(exe, &self.settings.category_overrides).label();
+                let cat = classify_app(exe, &self.settings.category_overrides).label(self.settings.lang);
                 let safe_name = entry.display_name.replace(',', " ");
                 out.push_str(&format!(
                     "{},{},{},{},{},{:.1}\n",
@@ -609,37 +613,62 @@ pub fn extract_browser_site(title: &str) -> Option<String> {
     }
 }
 
-/// Compact duration for KPIs and charts: "42с", "14м", "2ч 14м"
-pub fn format_duration(secs: u64) -> String {
+pub fn localize_app_name(exe: &str, stored: &str, lang: Lang) -> String {
+    if exe == "explorer.exe" || stored == "Проводник" {
+        lang.pick("Проводник", "File Explorer").to_string()
+    } else {
+        stored.to_string()
+    }
+}
+
+pub fn localize_sub_name(sub: &str, lang: Lang) -> String {
+    match sub {
+        "Другое" => lang.pick("Другое", "Other").to_string(),
+        "Кинопоиск" => lang.pick("Кинопоиск", "Kinopoisk").to_string(),
+        "Яндекс" => lang.pick("Яндекс", "Yandex").to_string(),
+        _ => sub.to_string(),
+    }
+}
+
+/// Compact duration for KPIs and charts: "42с"/"42s", "14м"/"14m", "2ч 14м"/"2h 14m"
+pub fn format_duration(secs: u64, lang: Lang) -> String {
+    let (su, mu, hu) = match lang {
+        Lang::Ru => ("с", "м", "ч"),
+        Lang::En => ("s", "m", "h"),
+    };
     if secs < 60 {
-        return format!("{}с", secs);
+        return format!("{}{}", secs, su);
     }
     let mins = secs / 60;
     if mins < 60 {
-        return format!("{}м", mins);
+        return format!("{}{}", mins, mu);
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
     if rem_mins == 0 {
-        format!("{}ч", hours)
+        format!("{}{}", hours, hu)
     } else {
-        format!("{}ч {}м", hours, rem_mins)
+        format!("{}{} {}{}", hours, hu, rem_mins, mu)
     }
 }
 
-/// Exact duration for per-app rows so you see live ticking progress: "42с", "14м 22с", "2ч 14м"
-pub fn format_duration_precise(secs: u64) -> String {
+/// Exact duration for per-app rows so you see live ticking progress
+pub fn format_duration_precise(secs: u64, lang: Lang) -> String {
+    let (su, mu, hu) = match lang {
+        Lang::Ru => ("с", "м", "ч"),
+        Lang::En => ("s", "m", "h"),
+    };
     if secs < 60 {
-        return format!("{}с", secs);
+        return format!("{}{}", secs, su);
     }
     let mins = secs / 60;
     let rem_secs = secs % 60;
     if mins < 60 {
-        return format!("{}м {:02}с", mins, rem_secs);
+        return format!("{}{} {:02}{}", mins, mu, rem_secs, su);
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
-    format!("{}ч {:02}м", hours, rem_mins)
+    format!("{}{} {:02}{}", hours, hu, rem_mins, mu)
 }
 
 pub fn format_minute_of_day(min: u16) -> String {

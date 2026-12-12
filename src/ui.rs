@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::i18n::Lang;
 use crate::model::{
-    classify_app, format_duration, format_duration_precise, format_minute_of_day, AggregatedApp,
-    Category, DayStats, LiveSnapshot, LiveStatus, TrackerData,
+    classify_app, format_duration, format_duration_precise, format_minute_of_day,
+    localize_app_name, localize_sub_name, AggregatedApp, Category, DayStats, LiveSnapshot,
+    LiveStatus, TrackerData,
 };
 use crate::tracker::SharedState;
 use crate::tray::{AppTray, TrayAction};
@@ -51,12 +53,12 @@ enum AppsPeriod {
 }
 
 impl AppsPeriod {
-    fn label(&self) -> &'static str {
+    fn label(&self, lang: Lang) -> &'static str {
         match self {
-            AppsPeriod::Today => "Сегодня",
-            AppsPeriod::Days7 => "7 дней",
-            AppsPeriod::Days30 => "30 дней",
-            AppsPeriod::AllTime => "Всё время",
+            AppsPeriod::Today => lang.pick("Сегодня", "Today"),
+            AppsPeriod::Days7 => lang.pick("7 дней", "7 days"),
+            AppsPeriod::Days30 => lang.pick("30 дней", "30 days"),
+            AppsPeriod::AllTime => lang.pick("Всё время", "All time"),
         }
     }
 
@@ -113,7 +115,12 @@ impl MonotrackApp {
         apply_dwm_style(hwnd);
 
         let visible = Arc::new(AtomicBool::new(!start_minimized));
-        let tray = AppTray::new(cc.egui_ctx.clone(), visible.clone(), hwnd).ok();
+        let init_lang = state
+            .data
+            .lock()
+            .map(|d| d.settings.lang)
+            .unwrap_or_default();
+        let tray = AppTray::new(cc.egui_ctx.clone(), visible.clone(), hwnd, init_lang).ok();
         let autostart_cached = is_autostart_enabled();
 
         let guard = Arc::new(instance_guard);
@@ -157,6 +164,14 @@ impl MonotrackApp {
             last_tooltip_update: Instant::now() - Duration::from_secs(20),
             force_quit: false,
         }
+    }
+
+    fn lang(&self) -> Lang {
+        self.state
+            .data
+            .lock()
+            .map(|d| d.settings.lang)
+            .unwrap_or_default()
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -205,26 +220,33 @@ impl MonotrackApp {
         if self.last_tooltip_update.elapsed() >= Duration::from_secs(10) {
             self.last_tooltip_update = Instant::now();
             if let Some(ref tray) = self.tray {
-                let today_secs = self
+                let (today_secs, lang) = self
                     .state
                     .data
                     .lock()
-                    .map(|d| d.today_total_seconds())
-                    .unwrap_or(0);
+                    .map(|d| (d.today_total_seconds(), d.settings.lang))
+                    .unwrap_or((0, Lang::default()));
                 let live_lbl = self
                     .state
                     .live
                     .lock()
                     .map(|l| match l.status {
-                        LiveStatus::Active => l.current_app_display.clone(),
-                        LiveStatus::WatchingMedia => format!("медиа: {}", l.current_app_display),
+                        LiveStatus::Active => {
+                            localize_app_name(&l.current_exe, &l.current_app_display, lang)
+                        }
+                        LiveStatus::WatchingMedia => format!(
+                            "{}: {}",
+                            lang.pick("медиа", "media"),
+                            localize_app_name(&l.current_exe, &l.current_app_display, lang)
+                        ),
                         LiveStatus::Afk => "AFK".into(),
-                        LiveStatus::Paused => "Пауза".into(),
+                        LiveStatus::Paused => lang.pick("Пауза", "Paused").into(),
                     })
                     .unwrap_or_else(|_| "—".into());
                 let tip = format!(
-                    "monotrack · Сегодня: {} · {}",
-                    format_duration(today_secs),
+                    "monotrack · {}: {} · {}",
+                    lang.pick("Сегодня", "Today"),
+                    format_duration(today_secs, lang),
                     live_lbl
                 );
                 tray.set_tooltip(&tip);
@@ -445,21 +467,23 @@ impl MonotrackApp {
 
         child_ui.add_space(10.0);
 
+        let lang = self.lang();
         // Live status pill
+        let app_disp = localize_app_name(&live.current_exe, &live.current_app_display, lang);
         let (dot_color, status_text) = match live.status {
             LiveStatus::Active => (
                 TEXT_PRIMARY,
                 match &live.current_sub {
-                    Some(sub) => format!("{} · {}", live.current_app_display, sub),
-                    None => live.current_app_display.clone(),
+                    Some(sub) => format!("{} · {}", app_disp, localize_sub_name(sub, lang)),
+                    None => app_disp,
                 },
             ),
             LiveStatus::WatchingMedia => (
                 TEXT_SECONDARY,
-                format!("медиа · {}", live.current_app_display),
+                format!("{} · {}", lang.pick("медиа", "media"), app_disp),
             ),
             LiveStatus::Afk => (TEXT_MUTED, "afk".to_string()),
-            LiveStatus::Paused => (TEXT_MUTED, "пауза".to_string()),
+            LiveStatus::Paused => (TEXT_MUTED, lang.pick("пауза", "paused").to_string()),
         };
 
         Frame::none()
@@ -486,18 +510,18 @@ impl MonotrackApp {
         child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
 
-            if header_icon_btn(ui, "×", "Свернуть в трей (Esc)").clicked() {
+            if header_icon_btn(ui, "×", lang.pick("Свернуть в трей (Esc)", "Minimize to tray (Esc)")).clicked() {
                 self.set_visible(ctx, false);
             }
-            if header_icon_btn(ui, "—", "Свернуть").clicked() {
+            if header_icon_btn(ui, "—", lang.pick("Свернуть", "Minimize")).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
             let paused = self.state.paused.load(Ordering::Relaxed);
             let pause_lbl = if paused { "▶" } else { "⏸" };
             let pause_tip = if paused {
-                "Продолжить трекинг"
+                lang.pick("Продолжить трекинг", "Resume tracking")
             } else {
-                "Поставить на паузу"
+                lang.pick("Поставить на паузу", "Pause tracking")
             };
             if header_icon_btn(ui, pause_lbl, pause_tip).clicked() {
                 self.state.paused.store(!paused, Ordering::Relaxed);
@@ -506,11 +530,11 @@ impl MonotrackApp {
             ui.add_space(10.0);
 
             let tabs = [
-                (Tab::Settings, "Настройки"),
-                (Tab::Activity, "Активность"),
-                (Tab::Week, "Неделя"),
-                (Tab::Apps, "Приложения"),
-                (Tab::Today, "Сегодня"),
+                (Tab::Settings, lang.pick("Настройки", "Settings")),
+                (Tab::Activity, lang.pick("Активность", "Activity")),
+                (Tab::Week, lang.pick("Неделя", "Week")),
+                (Tab::Apps, lang.pick("Приложения", "Apps")),
+                (Tab::Today, lang.pick("Сегодня", "Today")),
             ];
             for (t, label) in tabs {
                 let active = self.tab == t;
@@ -537,6 +561,7 @@ impl MonotrackApp {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
+        let lang = data_guard.settings.lang;
 
         let today_date = Local::now().date_naive();
         let view_date = today_date
@@ -553,13 +578,13 @@ impl MonotrackApp {
                 self.day_offset = self.day_offset.saturating_add(1);
             }
             let date_label = if is_today {
-                format!("Сегодня · {}", view_date.format("%d.%m.%Y"))
+                format!("{} · {}", lang.pick("Сегодня", "Today"), view_date.format("%d.%m.%Y"))
             } else if self.day_offset == 1 {
-                format!("Вчера · {}", view_date.format("%d.%m.%Y"))
+                format!("{} · {}", lang.pick("Вчера", "Yesterday"), view_date.format("%d.%m.%Y"))
             } else {
                 format!(
                     "{} · {}",
-                    russian_weekday(view_date),
+                    weekday_short(view_date, lang),
                     view_date.format("%d.%m.%Y")
                 )
             };
@@ -572,7 +597,7 @@ impl MonotrackApp {
                 if small_pill_btn(ui, "›", false).clicked() {
                     self.day_offset = self.day_offset.saturating_sub(1);
                 }
-                if small_pill_btn(ui, "К сегодня", false).clicked() {
+                if small_pill_btn(ui, lang.pick("К сегодня", "Today"), false).clicked() {
                     self.day_offset = 0;
                 }
             }
@@ -584,9 +609,10 @@ impl MonotrackApp {
                     let goal_secs = goal_mins as u64 * 60;
                     let pct = (day_stats.total_seconds as f64 / goal_secs as f64 * 100.0).round() as u32;
                     let lbl = format!(
-                        "лимит: {} / {} ({}%)",
-                        format_duration(day_stats.total_seconds),
-                        format_duration(goal_secs),
+                        "{}: {} / {} ({}%)",
+                        lang.pick("лимит", "goal"),
+                        format_duration(day_stats.total_seconds, lang),
+                        format_duration(goal_secs, lang),
                         pct
                     );
                     ui.label(
@@ -608,10 +634,10 @@ impl MonotrackApp {
             .map(|(_, _, s)| *s)
             .collect();
         let avg_sub = if active_days.is_empty() {
-            "собираем историю".to_string()
+            lang.pick("собираем историю", "collecting history").to_string()
         } else {
             let avg = active_days.iter().sum::<u64>() / active_days.len() as u64;
-            format!("среднее за 7д: {}", format_duration(avg))
+            format!("{} {}", lang.pick("среднее за 7д:", "7d avg:"), format_duration(avg, lang))
         };
 
         let cat_totals = category_totals(
@@ -628,11 +654,11 @@ impl MonotrackApp {
                     0
                 };
                 (
-                    cat.label().to_string(),
-                    format!("{} · {}%", format_duration(*secs), pct),
+                    cat.label(lang).to_string(),
+                    format!("{} · {}%", format_duration(*secs, lang), pct),
                 )
             })
-            .unwrap_or_else(|| ("—".to_string(), "пока нет данных".to_string()));
+            .unwrap_or_else(|| ("—".to_string(), lang.pick("пока нет данных", "no data yet").to_string()));
 
         let rhythm_val = match (day_stats.first_active_min, day_stats.last_active_min) {
             (Some(f), Some(l)) => {
@@ -641,9 +667,9 @@ impl MonotrackApp {
             _ => "—".to_string(),
         };
         let media_note = if day_stats.media_afk_seconds >= 60 {
-            format!("из них медиа: {}", format_duration(day_stats.media_afk_seconds))
+            format!("{} {}", lang.pick("из них медиа:", "incl. media:"), format_duration(day_stats.media_afk_seconds, lang))
         } else {
-            "первый и последний вход".to_string()
+            lang.pick("первый и последний вход", "first & last active").to_string()
         };
 
         // 4 KPI Cards Row
@@ -656,40 +682,58 @@ impl MonotrackApp {
             kpi_card(
                 ui,
                 card_w,
-                if is_today { "ВСЕГО ЗА ПК" } else { "ЗА ЭТОТ ДЕНЬ" },
-                &format_duration_precise(day_stats.total_seconds),
+                if is_today {
+                    lang.pick("ВСЕГО ЗА ПК", "TOTAL SCREEN TIME")
+                } else {
+                    lang.pick("ЗА ЭТОТ ДЕНЬ", "DAY TOTAL")
+                },
+                &format_duration_precise(day_stats.total_seconds, lang),
                 &avg_sub,
             );
-            kpi_card(ui, card_w, "ТОП КАТЕГОРИЯ", &top_cat_name, &top_cat_sub);
+            kpi_card(
+                ui,
+                card_w,
+                lang.pick("ТОП КАТЕГОРИЯ", "TOP CATEGORY"),
+                &top_cat_name,
+                &top_cat_sub,
+            );
             if is_today {
                 let break_hint = if live.current_session_secs >= 7200 {
                     format!(
-                        "пора размяться · макс {}",
-                        format_duration(day_stats.longest_session_secs)
+                        "{} {}",
+                        lang.pick("пора размяться · макс", "take a break · max"),
+                        format_duration(day_stats.longest_session_secs, lang)
                     )
                 } else {
                     format!(
-                        "макс сегодня: {}",
-                        format_duration(day_stats.longest_session_secs)
+                        "{} {}",
+                        lang.pick("макс сегодня:", "today's max:"),
+                        format_duration(day_stats.longest_session_secs, lang)
                     )
                 };
                 kpi_card(
                     ui,
                     card_w,
-                    "ТЕКУЩАЯ СЕССИЯ",
-                    &format_duration_precise(live.current_session_secs),
+                    lang.pick("ТЕКУЩАЯ СЕССИЯ", "CURRENT SESSION"),
+                    &format_duration_precise(live.current_session_secs, lang),
                     &break_hint,
                 );
             } else {
                 kpi_card(
                     ui,
                     card_w,
-                    "МАКС. СЕССИЯ",
-                    &format_duration(day_stats.longest_session_secs),
-                    "непрерывно за ПК",
+                    lang.pick("МАКС. СЕССИЯ", "LONGEST SESSION"),
+                    &format_duration(day_stats.longest_session_secs, lang),
+                    lang.pick("непрерывно за ПК", "continuous focus"),
                 );
             }
-            kpi_card(ui, card_w, "РЕЖИМ ДНЯ", &rhythm_val, &media_note);
+            kpi_card(
+                ui,
+                card_w,
+                lang.pick("РЕЖИМ ДНЯ", "ACTIVE HOURS"),
+                &rhythm_val,
+                &media_note,
+            );
         });
 
         ui.add_space(14.0);
@@ -698,7 +742,7 @@ impl MonotrackApp {
         glass_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("АКТИВНОСТЬ ПО ЧАСАМ")
+                    RichText::new(lang.pick("АКТИВНОСТЬ ПО ЧАСАМ", "HOURLY ACTIVITY"))
                         .size(11.0)
                         .color(TEXT_MUTED)
                         .strong(),
@@ -717,6 +761,7 @@ impl MonotrackApp {
                 &day_stats.hourly_seconds,
                 Some(&day_stats.hourly_top_app),
                 92.0,
+                lang,
             );
         });
 
@@ -726,13 +771,13 @@ impl MonotrackApp {
         if !cat_totals.is_empty() && day_stats.total_seconds > 0 {
             glass_card(ui, |ui| {
                 ui.label(
-                    RichText::new("КАТЕГОРИИ")
+                    RichText::new(lang.pick("КАТЕГОРИИ", "CATEGORIES"))
                         .size(11.0)
                         .color(TEXT_MUTED)
                         .strong(),
                 );
                 ui.add_space(8.0);
-                render_category_bar(ui, &cat_totals, day_stats.total_seconds);
+                render_category_bar(ui, &cat_totals, day_stats.total_seconds, lang);
             });
             ui.add_space(14.0);
         }
@@ -744,13 +789,13 @@ impl MonotrackApp {
         glass_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ВРЕМЯ ПО ПРИЛОЖЕНИЯМ")
+                    RichText::new(lang.pick("ВРЕМЯ ПО ПРИЛОЖЕНИЯМ", "TIME BY APPLICATION"))
                         .size(11.0)
                         .color(TEXT_MUTED)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_pill_btn(ui, "Все приложения →", false).clicked() {
+                    if small_pill_btn(ui, lang.pick("Все приложения →", "All apps →"), false).clicked() {
                         self.tab = Tab::Apps;
                     }
                 });
@@ -765,6 +810,7 @@ impl MonotrackApp {
                 &mut self.expanded_app,
                 &mut cat_change,
                 &mut ignore_exe,
+                lang,
             );
         });
 
@@ -776,6 +822,7 @@ impl MonotrackApp {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
+        let lang = data_guard.settings.lang;
 
         // Top Toolbar: Period selector + Search
         ui.horizontal(|ui| {
@@ -786,14 +833,14 @@ impl MonotrackApp {
                 AppsPeriod::Days30,
                 AppsPeriod::AllTime,
             ] {
-                if small_pill_btn(ui, p.label(), self.apps_period == p).clicked() {
+                if small_pill_btn(ui, p.label(lang), self.apps_period == p).clicked() {
                     self.apps_period = p;
                 }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let search = egui::TextEdit::singleline(&mut self.apps_search)
-                    .hint_text("Поиск приложения…")
+                    .hint_text(lang.pick("Поиск приложения…", "Search app…"))
                     .desired_width(190.0)
                     .font(FontId::new(12.0, FontFamily::Proportional));
                 ui.add(search);
@@ -805,12 +852,12 @@ impl MonotrackApp {
         // Category Filter Pills
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            if small_pill_btn(ui, "Все", self.apps_cat_filter.is_none()).clicked() {
+            if small_pill_btn(ui, lang.pick("Все", "All"), self.apps_cat_filter.is_none()).clicked() {
                 self.apps_cat_filter = None;
             }
             for cat in Category::ALL {
                 let sel = self.apps_cat_filter == Some(cat);
-                if small_pill_btn(ui, cat.label(), sel).clicked() {
+                if small_pill_btn(ui, cat.label(lang), sel).clicked() {
                     self.apps_cat_filter = if sel { None } else { Some(cat) };
                 }
             }
@@ -829,12 +876,13 @@ impl MonotrackApp {
                     }
                 }
                 if !q.is_empty() {
-                    let match_name = a.display_name.to_lowercase().contains(&q);
+                    let disp = localize_app_name(&a.exe, &a.display_name, lang).to_lowercase();
+                    let match_name = disp.contains(&q);
                     let match_exe = a.exe.to_lowercase().contains(&q);
                     let match_sub = a
                         .sub_activities
                         .keys()
-                        .any(|s| s.to_lowercase().contains(&q));
+                        .any(|s| localize_sub_name(s, lang).to_lowercase().contains(&q));
                     return match_name || match_exe || match_sub;
                 }
                 true
@@ -851,10 +899,12 @@ impl MonotrackApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} · {} прил. · всего {}",
-                        self.apps_period.label().to_uppercase(),
+                        "{} · {} {} · {} {}",
+                        self.apps_period.label(lang).to_uppercase(),
                         filtered.len(),
-                        format_duration_precise(total_filtered)
+                        lang.pick("прил.", "apps"),
+                        lang.pick("всего", "total"),
+                        format_duration_precise(total_filtered, lang)
                     ))
                     .size(11.0)
                     .color(TEXT_MUTED)
@@ -862,9 +912,12 @@ impl MonotrackApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("кликни категорию чтобы поменять")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
+                        RichText::new(lang.pick(
+                            "кликни категорию чтобы поменять",
+                            "click category to change",
+                        ))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
                     );
                 });
             });
@@ -872,9 +925,12 @@ impl MonotrackApp {
 
             if filtered.is_empty() {
                 ui.label(
-                    RichText::new("Ничего не найдено за выбранный период.")
-                        .size(12.5)
-                        .color(TEXT_MUTED),
+                    RichText::new(lang.pick(
+                        "Ничего не найдено за выбранный период.",
+                        "Nothing recorded for this period.",
+                    ))
+                    .size(12.5)
+                    .color(TEXT_MUTED),
                 );
                 return;
             }
@@ -888,6 +944,7 @@ impl MonotrackApp {
                 let is_live = live.status == LiveStatus::Active && live.current_exe == app.exe;
                 let has_subs = !app.sub_activities.is_empty();
                 let is_expanded = self.expanded_app.as_deref() == Some(app.exe.as_str());
+                let app_name = localize_app_name(&app.exe, &app.display_name, lang);
 
                 let row = Frame::none()
                     .fill(if is_expanded {
@@ -918,11 +975,11 @@ impl MonotrackApp {
                             };
                             let name_resp = ui
                                 .label(
-                                    RichText::new(format!("{}{}", arrow, app.display_name))
+                                    RichText::new(format!("{}{}", arrow, app_name))
                                         .size(13.0)
                                         .color(TEXT_PRIMARY),
                                 )
-                                .on_hover_text(format!("Процесс: {}", app.exe));
+                                .on_hover_text(format!("{}: {}", lang.pick("Процесс", "Process"), app.exe));
                             if has_subs && name_resp.interact(Sense::click()).clicked() {
                                 if is_expanded {
                                     self.expanded_app = None;
@@ -936,7 +993,7 @@ impl MonotrackApp {
                             let cat_btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(app.category.label())
+                                        RichText::new(app.category.label(lang))
                                             .size(10.0)
                                             .color(TEXT_SECONDARY),
                                     )
@@ -945,7 +1002,7 @@ impl MonotrackApp {
                                     .rounding(Rounding::same(4.0))
                                     .min_size(Vec2::new(0.0, 18.0)),
                                 )
-                                .on_hover_text("Сменить категорию");
+                                .on_hover_text(lang.pick("Сменить категорию", "Change category"));
                             if cat_btn.clicked() {
                                 ui.memory_mut(|m| m.toggle_popup(popup_id));
                             }
@@ -958,7 +1015,7 @@ impl MonotrackApp {
                                     ui.set_min_width(110.0);
                                     for c in Category::ALL {
                                         if ui
-                                            .selectable_label(app.category == c, c.label())
+                                            .selectable_label(app.category == c, c.label(lang))
                                             .clicked()
                                         {
                                             cat_change = Some((app.exe.clone(), c));
@@ -978,7 +1035,10 @@ impl MonotrackApp {
                                         .stroke(Stroke::NONE)
                                         .min_size(Vec2::new(20.0, 20.0)),
                                     )
-                                    .on_hover_text("Скрыть из статистики (игнорировать процесс)");
+                                    .on_hover_text(lang.pick(
+                                        "Скрыть из статистики (игнорировать процесс)",
+                                        "Hide from stats (ignore process)",
+                                    ));
                                 if hide_btn.clicked() {
                                     ignore_exe = Some(app.exe.clone());
                                 }
@@ -990,18 +1050,21 @@ impl MonotrackApp {
                                 );
                                 ui.add_space(6.0);
 
-                                let time_lbl = format_duration_precise(app.total_seconds);
+                                let time_lbl = format_duration_precise(app.total_seconds, lang);
                                 let time_tip = if self.apps_period != AppsPeriod::Today
                                     && app.today_seconds > 0
                                 {
                                     format!(
-                                        "Всего: {}\nСегодня: {}\nДней использовано: {}",
+                                        "{}: {}\n{}: {}\n{}: {}",
+                                        lang.pick("Всего", "Total"),
                                         time_lbl,
-                                        format_duration_precise(app.today_seconds),
+                                        lang.pick("Сегодня", "Today"),
+                                        format_duration_precise(app.today_seconds, lang),
+                                        lang.pick("Дней использовано", "Days used"),
                                         app.days_used
                                     )
                                 } else {
-                                    format!("{} ({} сек)", time_lbl, app.total_seconds)
+                                    format!("{} ({} {})", time_lbl, app.total_seconds, lang.pick("сек", "sec"))
                                 };
                                 ui.label(
                                     RichText::new(time_lbl)
@@ -1013,7 +1076,7 @@ impl MonotrackApp {
                                 ui.add_space(10.0);
 
                                 // 7-day mini sparkline
-                                render_sparkline(ui, &app.last_7_days);
+                                render_sparkline(ui, &app.last_7_days, lang);
                             });
                         });
 
@@ -1044,11 +1107,13 @@ impl MonotrackApp {
                                 ui.horizontal(|ui| {
                                     ui.add_space(22.0);
                                     ui.label(
-                                        RichText::new(sub_name).size(11.5).color(TEXT_SECONDARY),
+                                        RichText::new(localize_sub_name(sub_name, lang))
+                                            .size(11.5)
+                                            .color(TEXT_SECONDARY),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new(format_duration_precise(sub_secs))
+                                            RichText::new(format_duration_precise(sub_secs, lang))
                                                 .font(FontId::new(11.0, FontFamily::Monospace))
                                                 .color(TEXT_MUTED),
                                         );
@@ -1077,6 +1142,7 @@ impl MonotrackApp {
         cat_change: Option<(String, Category)>,
         ignore_exe: Option<String>,
     ) {
+        let lang = self.lang();
         if let Some((exe, cat)) = cat_change {
             if let Ok(mut data) = self.state.data.lock() {
                 data.settings.category_overrides.insert(exe.clone(), cat);
@@ -1087,14 +1153,23 @@ impl MonotrackApp {
                 }
             }
             self.state.save_now();
-            self.show_toast(format!("Категория изменена → {}", cat.label()));
+            self.show_toast(format!(
+                "{} → {}",
+                lang.pick("Категория изменена", "Category updated"),
+                cat.label(lang)
+            ));
         }
         if let Some(exe) = ignore_exe {
             if let Ok(mut data) = self.state.data.lock() {
                 data.settings.ignored_apps.insert(exe.clone());
             }
             self.state.save_now();
-            self.show_toast(format!("Скрыто: {} (можно вернуть в Настройках)", exe));
+            self.show_toast(format!(
+                "{}: {} ({})",
+                lang.pick("Скрыто", "Hidden"),
+                exe,
+                lang.pick("можно вернуть в Настройках", "restore in Settings")
+            ));
         }
     }
 
@@ -1103,6 +1178,7 @@ impl MonotrackApp {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
+        let lang = data_guard.settings.lang;
 
         let last7 = data_guard.last_n_days(7);
         let week_total: u64 = last7.iter().map(|(_, _, s)| *s).sum();
@@ -1122,23 +1198,23 @@ impl MonotrackApp {
             kpi_card(
                 ui,
                 card_w,
-                "ЗА 7 ДНЕЙ",
-                &format_duration(week_total),
-                "суммарное время",
+                lang.pick("ЗА 7 ДНЕЙ", "LAST 7 DAYS"),
+                &format_duration(week_total, lang),
+                lang.pick("суммарное время", "total time"),
             );
             kpi_card(
                 ui,
                 card_w,
-                "В СРЕДНЕМ В ДЕНЬ",
-                &format_duration(week_avg),
-                &format!("активных дней: {}", active_count),
+                lang.pick("В СРЕДНЕМ В ДЕНЬ", "DAILY AVERAGE"),
+                &format_duration(week_avg, lang),
+                &format!("{} {}", lang.pick("активных дней:", "active days:"), active_count),
             );
             kpi_card(
                 ui,
                 card_w,
-                "ПИКОВЫЙ ДЕНЬ",
-                &format_duration(max_day),
-                "максимум за неделю",
+                lang.pick("ПИКОВЫЙ ДЕНЬ", "PEAK DAY"),
+                &format_duration(max_day, lang),
+                lang.pick("максимум за неделю", "week maximum"),
             );
         });
 
@@ -1147,16 +1223,19 @@ impl MonotrackApp {
         glass_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ПОСЛЕДНИЕ 7 ДНЕЙ")
+                    RichText::new(lang.pick("ПОСЛЕДНИЕ 7 ДНЕЙ", "LAST 7 DAYS"))
                         .size(11.0)
                         .color(TEXT_MUTED)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("кликни столбец для деталей")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
+                        RichText::new(lang.pick(
+                            "кликни столбец для деталей",
+                            "click a bar for details",
+                        ))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
                     );
                 });
             });
@@ -1213,13 +1292,13 @@ impl MonotrackApp {
                     ui.painter().text(
                         egui::pos2(x + bar_w * 0.5, val_rect.top() - 6.0),
                         egui::Align2::CENTER_BOTTOM,
-                        format_duration(*secs),
+                        format_duration(*secs, lang),
                         FontId::new(10.5, FontFamily::Monospace),
                         if is_sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
                     );
                 }
 
-                let lbl = format!("{} {}", russian_weekday(*date), date.day());
+                let lbl = format!("{} {}", weekday_short(*date, lang), date.day());
                 ui.painter().text(
                     egui::pos2(x + bar_w * 0.5, rect.top() + chart_h + 13.0),
                     egui::Align2::CENTER_CENTER,
@@ -1228,7 +1307,7 @@ impl MonotrackApp {
                     if is_sel { TEXT_PRIMARY } else { TEXT_MUTED },
                 );
 
-                resp.on_hover_text(format!("{}\n{}", key, format_duration_precise(*secs)));
+                resp.on_hover_text(format!("{}\n{}", key, format_duration_precise(*secs, lang)));
             }
         });
 
@@ -1245,14 +1324,14 @@ impl MonotrackApp {
         glass_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("ДЕТАЛИ ЗА {}", selected_key))
+                    RichText::new(format!("{} {}", lang.pick("ДЕТАЛИ ЗА", "DETAILS FOR"), selected_key))
                         .size(11.0)
                         .color(TEXT_MUTED)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format_duration_precise(day_stats.total_seconds))
+                        RichText::new(format_duration_precise(day_stats.total_seconds, lang))
                             .font(FontId::new(12.0, FontFamily::Monospace))
                             .color(TEXT_PRIMARY),
                     );
@@ -1268,6 +1347,7 @@ impl MonotrackApp {
                 &mut self.expanded_app,
                 &mut cat_change,
                 &mut ignore_exe,
+                lang,
             );
         });
 
@@ -1279,6 +1359,7 @@ impl MonotrackApp {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
+        let lang = data_guard.settings.lang;
 
         let total_all_secs: u64 = data_guard.days.values().map(|d| d.total_seconds).sum();
         let streak = data_guard.streak_days();
@@ -1298,17 +1379,18 @@ impl MonotrackApp {
                 if data_guard.settings.ignored_apps.contains(exe) {
                     continue;
                 }
+                let disp = localize_app_name(exe, &app.display_name, lang);
                 let e = all_apps
                     .entry(exe.clone())
-                    .or_insert_with(|| (app.display_name.clone(), 0));
+                    .or_insert_with(|| (disp, 0));
                 e.1 += app.seconds;
             }
         }
         let top_all = all_apps
             .values()
             .max_by_key(|(_, s)| *s)
-            .map(|(n, s)| (n.clone(), format_duration(*s)))
-            .unwrap_or_else(|| ("—".into(), "нет данных".into()));
+            .map(|(n, s)| (n.clone(), format_duration(*s, lang)))
+            .unwrap_or_else(|| ("—".into(), lang.pick("нет данных", "no data").into()));
 
         let avail = ui.available_width();
         let card_w = ((avail - 20.0) / 3.0).max(160.0);
@@ -1317,18 +1399,18 @@ impl MonotrackApp {
             kpi_card(
                 ui,
                 card_w,
-                "СТРИК ДНЕЙ",
-                &format!("{} дн", streak),
-                &format!("всего дней: {}", tracked_days),
+                lang.pick("СТРИК ДНЕЙ", "DAY STREAK"),
+                &format!("{} {}", streak, lang.pick("дн", "d")),
+                &format!("{} {}", lang.pick("всего дней:", "total days:"), tracked_days),
             );
             kpi_card(
                 ui,
                 card_w,
-                "ВСЕГО ЗА ВСЁ ВРЕМЯ",
-                &format_duration(total_all_secs),
-                "локальная история",
+                lang.pick("ВСЕГО ЗА ВСЁ ВРЕМЯ", "ALL-TIME TOTAL"),
+                &format_duration(total_all_secs, lang),
+                lang.pick("локальная история", "local history"),
             );
-            kpi_card(ui, card_w, "ТОП ПРИЛОЖЕНИЕ", &top_all.0, &top_all.1);
+            kpi_card(ui, card_w, lang.pick("ТОП ПРИЛОЖЕНИЕ", "TOP APP"), &top_all.0, &top_all.1);
         });
 
         ui.add_space(14.0);
@@ -1336,13 +1418,13 @@ impl MonotrackApp {
         glass_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ТЕПЛОВАЯ КАРТА АКТИВНОСТИ (16 НЕДЕЛЬ)")
+                    RichText::new(lang.pick("ТЕПЛОВАЯ КАРТА АКТИВНОСТИ (16 НЕДЕЛЬ)", "ACTIVITY HEATMAP (16 WEEKS)"))
                         .size(11.0)
                         .color(TEXT_MUTED)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("больше").size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(lang.pick("больше", "more")).size(10.5).color(TEXT_MUTED));
                     for shade in [250u8, 180, 115, 65, 28] {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().rect_filled(
@@ -1351,11 +1433,11 @@ impl MonotrackApp {
                             Color32::from_rgb(shade, shade, shade.saturating_add(4)),
                         );
                     }
-                    ui.label(RichText::new("меньше").size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(lang.pick("меньше", "less")).size(10.5).color(TEXT_MUTED));
                 });
             });
             ui.add_space(12.0);
-            render_heatmap(ui, &data_guard);
+            render_heatmap(ui, &data_guard, lang);
         });
 
         ui.add_space(14.0);
@@ -1363,10 +1445,13 @@ impl MonotrackApp {
         glass_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("РИТМ СУТОК (КОГДА ТЫ ОБЫЧНО ЗА ПК)")
-                        .size(11.0)
-                        .color(TEXT_MUTED)
-                        .strong(),
+                    RichText::new(lang.pick(
+                        "РИТМ СУТОК (КОГДА ТЫ ОБЫЧНО ЗА ПК)",
+                        "DAILY RHYTHM (WHEN YOU ARE USUALLY ACTIVE)",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_MUTED)
+                    .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let peak_hour = avg_hourly
@@ -1374,8 +1459,8 @@ impl MonotrackApp {
                         .enumerate()
                         .max_by_key(|(_, &v)| v)
                         .filter(|(_, &v)| v > 0)
-                        .map(|(h, _)| format!("пик: {:02}:00", h))
-                        .unwrap_or_else(|| "собираем данные".into());
+                        .map(|(h, _)| format!("{}: {:02}:00", lang.pick("пик", "peak"), h))
+                        .unwrap_or_else(|| lang.pick("собираем данные", "collecting data").into());
                     ui.label(
                         RichText::new(peak_hour)
                             .font(FontId::new(11.0, FontFamily::Monospace))
@@ -1384,17 +1469,44 @@ impl MonotrackApp {
                 });
             });
             ui.add_space(10.0);
-            render_hourly_chart(ui, &avg_hourly, None, 92.0);
+            render_hourly_chart(ui, &avg_hourly, None, 92.0, lang);
         });
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let mut lang = self.lang();
+        let mut lang_changed_to: Option<Lang> = None;
         let mut changed = false;
         let mut unignore_exe: Option<String> = None;
 
         glass_card(ui, |ui| {
             ui.label(
-                RichText::new("ТРЕКИНГ И AFK")
+                RichText::new(lang.pick("ЯЗЫК ИНТЕРФЕЙСА", "INTERFACE LANGUAGE"))
+                    .size(11.0)
+                    .color(TEXT_MUTED)
+                    .strong(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for l in Lang::ALL {
+                    if small_pill_btn(ui, l.display_name(), lang == l).clicked() {
+                        if let Ok(mut data) = self.state.data.lock() {
+                            data.settings.lang = l;
+                        }
+                        lang = l;
+                        lang_changed_to = Some(l);
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+
+        glass_card(ui, |ui| {
+            ui.label(
+                RichText::new(lang.pick("ТРЕКИНГ И AFK", "TRACKING & AFK"))
                     .size(11.0)
                     .color(TEXT_MUTED)
                     .strong(),
@@ -1405,13 +1517,16 @@ impl MonotrackApp {
                 let mut mins = (data.settings.afk_timeout_secs / 60).clamp(1, 30) as u32;
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Порог AFK (минут без ввода):")
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
+                        RichText::new(lang.pick(
+                            "Порог AFK (минут без ввода):",
+                            "AFK threshold (minutes idle):",
+                        ))
+                        .size(13.0)
+                        .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("{} мин", mins))
+                            RichText::new(format!("{} {}", mins, lang.pick("мин", "min")))
                                 .font(FontId::new(12.5, FontFamily::Monospace))
                                 .color(TEXT_PRIMARY),
                         );
@@ -1431,15 +1546,18 @@ impl MonotrackApp {
                 let mut goal_hrs = data.settings.daily_goal_mins / 60;
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Мягкий дневной лимит (0 = выкл):")
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
+                        RichText::new(lang.pick(
+                            "Мягкий дневной лимит (0 = выкл):",
+                            "Soft daily goal (0 = off):",
+                        ))
+                        .size(13.0)
+                        .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let lbl = if goal_hrs == 0 {
-                            "выкл".to_string()
+                            lang.pick("выкл", "off").to_string()
                         } else {
-                            format!("{}ч", goal_hrs)
+                            format!("{}{}", goal_hrs, lang.pick("ч", "h"))
                         };
                         ui.label(
                             RichText::new(lbl)
@@ -1461,14 +1579,18 @@ impl MonotrackApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("Медиа-исключение для AFK")
-                                .size(13.0)
-                                .color(TEXT_PRIMARY),
+                            RichText::new(lang.pick(
+                                "Медиа-исключение для AFK",
+                                "Media AFK bypass",
+                            ))
+                            .size(13.0)
+                            .color(TEXT_PRIMARY),
                         );
                         ui.label(
-                            RichText::new(
+                            RichText::new(lang.pick(
                                 "Продолжать считать время при просмотре фильмов (MPC-BE, Jellyfin, YouTube) или если играет звук",
-                            )
+                                "Keep counting time when watching videos (MPC-BE, Jellyfin, YouTube) or while audio plays",
+                            ))
                             .size(11.5)
                             .color(TEXT_MUTED),
                         );
@@ -1497,14 +1619,21 @@ impl MonotrackApp {
 
         glass_card(ui, |ui| {
             ui.label(
-                RichText::new("СКРЫТЫЕ / ИГНОРИРУЕМЫЕ ПРОЦЕССЫ")
-                    .size(11.0)
-                    .color(TEXT_MUTED)
-                    .strong(),
+                RichText::new(lang.pick(
+                    "СКРЫТЫЕ / ИГНОРИРУЕМЫЕ ПРОЦЕССЫ",
+                    "HIDDEN / IGNORED PROCESSES",
+                ))
+                .size(11.0)
+                .color(TEXT_MUTED)
+                .strong(),
             );
             ui.add_space(8.0);
             if ignored_list.is_empty() {
-                ui.label(RichText::new("Список пуст").size(12.0).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(lang.pick("Список пуст", "List is empty"))
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -1522,7 +1651,18 @@ impl MonotrackApp {
                 data.settings.ignored_apps.remove(&exe);
                 changed = true;
             }
-            self.show_toast(format!("Возвращено в статистику: {}", exe));
+            self.show_toast(format!(
+                "{}: {}",
+                lang.pick("Возвращено в статистику", "Restored to stats"),
+                exe
+            ));
+        }
+
+        if let Some(new_lang) = lang_changed_to {
+            if let Some(ref tray) = self.tray {
+                tray.set_lang(new_lang);
+            }
+            self.last_tooltip_update = Instant::now() - Duration::from_secs(20);
         }
 
         if changed {
@@ -1533,7 +1673,7 @@ impl MonotrackApp {
 
         glass_card(ui, |ui| {
             ui.label(
-                RichText::new("СИСТЕМА И ДАННЫЕ")
+                RichText::new(lang.pick("СИСТЕМА И ДАННЫЕ", "SYSTEM & DATA"))
                     .size(11.0)
                     .color(TEXT_MUTED)
                     .strong(),
@@ -1543,14 +1683,17 @@ impl MonotrackApp {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Автозагрузка с Windows")
+                        RichText::new(lang.pick("Автозагрузка с Windows", "Launch with Windows"))
                             .size(13.0)
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("Тихий запуск в трее при старте системы (--minimized)")
-                            .size(11.5)
-                            .color(TEXT_MUTED),
+                        RichText::new(lang.pick(
+                            "Тихий запуск в трее при старте системы (--minimized)",
+                            "Start silently in system tray on login (--minimized)",
+                        ))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1560,12 +1703,16 @@ impl MonotrackApp {
                             Ok(()) => {
                                 self.autostart_cached = auto;
                                 self.show_toast(if auto {
-                                    "Добавлено в автозагрузку"
+                                    lang.pick("Добавлено в автозагрузку", "Autostart enabled")
                                 } else {
-                                    "Убрано из автозагрузки"
+                                    lang.pick("Убрано из автозагрузки", "Autostart disabled")
                                 });
                             }
-                            Err(e) => self.show_toast(format!("Ошибка: {}", e)),
+                            Err(e) => self.show_toast(format!(
+                                "{}: {}",
+                                lang.pick("Ошибка", "Error"),
+                                e
+                            )),
                         }
                     }
                 });
@@ -1576,35 +1723,44 @@ impl MonotrackApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                if mono_button(ui, "Открыть папку данных").clicked() {
+                if mono_button(ui, lang.pick("Открыть папку данных", "Open data folder")).clicked() {
                     let dir = TrackerData::data_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::process::Command::new("explorer").arg(dir).spawn();
                 }
 
-                if mono_button(ui, "Экспорт в CSV").clicked() {
+                if mono_button(ui, lang.pick("Экспорт в CSV", "Export CSV")).clicked() {
                     let res = self.state.data.lock().ok().map(|data| data.export_csv());
                     if let Some(res) = res {
                         match res {
                             Ok(p) => self.show_toast(format!(
-                                "Экспортировано: {}",
+                                "{}: {}",
+                                lang.pick("Экспортировано", "Exported"),
                                 p.file_name().unwrap_or_default().to_string_lossy()
                             )),
-                            Err(e) => self.show_toast(format!("Ошибка экспорта: {}", e)),
+                            Err(e) => self.show_toast(format!(
+                                "{}: {}",
+                                lang.pick("Ошибка экспорта", "Export error"),
+                                e
+                            )),
                         }
                     }
                 }
 
-                if mono_button(ui, "Сохранить сейчас").clicked() {
+                if mono_button(ui, lang.pick("Сохранить сейчас", "Save now")).clicked() {
                     self.state.save_now();
-                    self.show_toast("Данные сохранены на диск");
+                    self.show_toast(lang.pick("Данные сохранены на диск", "Data saved to disk"));
                 }
             });
 
             ui.add_space(10.0);
             ui.label(
                 RichText::new(format!(
-                    "Хоткеи: 1–5 вкладки · Esc свернуть в трей · База: {}",
+                    "{}: {}",
+                    lang.pick(
+                        "Хоткеи: 1–5 вкладки · Esc свернуть в трей · База",
+                        "Hotkeys: 1–5 tabs · Esc minimize to tray · DB",
+                    ),
                     TrackerData::data_file().display()
                 ))
                 .font(FontId::new(11.0, FontFamily::Monospace))
@@ -1697,7 +1853,7 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
         });
 }
 
-fn render_sparkline(ui: &mut egui::Ui, vals: &[u64; 7]) {
+fn render_sparkline(ui: &mut egui::Ui, vals: &[u64; 7], lang: Lang) {
     let max_v = vals.iter().copied().max().unwrap_or(1).max(1);
     let w = 44.0;
     let h = 16.0;
@@ -1721,7 +1877,7 @@ fn render_sparkline(ui: &mut egui::Ui, vals: &[u64; 7]) {
         );
         ui.painter().rect_filled(r, Rounding::same(1.0), col);
     }
-    resp.on_hover_text("Активность за последние 7 дней");
+    resp.on_hover_text(lang.pick("Активность за последние 7 дней", "Activity over last 7 days"));
 }
 
 fn render_hourly_chart(
@@ -1729,6 +1885,7 @@ fn render_hourly_chart(
     hours: &[u64; 24],
     top_apps: Option<&[String; 24]>,
     height: f32,
+    lang: Lang,
 ) {
     let avail_w = ui.available_width();
     let max_val = hours.iter().copied().max().unwrap_or(1).max(60);
@@ -1783,14 +1940,14 @@ fn render_hourly_chart(
                     "{:02}:00–{:02}:59\n{} · {}",
                     h,
                     h,
-                    format_duration_precise(secs),
-                    apps[h]
+                    format_duration_precise(secs, lang),
+                    localize_app_name("", &apps[h], lang)
                 )
             } else {
-                format!("{:02}:00–{:02}:59\n{}", h, h, format_duration_precise(secs))
+                format!("{:02}:00–{:02}:59\n{}", h, h, format_duration_precise(secs, lang))
             }
         } else {
-            format!("{:02}:00–{:02}:59\n{}", h, h, format_duration_precise(secs))
+            format!("{:02}:00–{:02}:59\n{}", h, h, format_duration_precise(secs, lang))
         };
         resp.on_hover_text(tip);
     }
@@ -1814,7 +1971,7 @@ fn category_totals(
     vec
 }
 
-fn render_category_bar(ui: &mut egui::Ui, cats: &[(Category, u64)], total: u64) {
+fn render_category_bar(ui: &mut egui::Ui, cats: &[(Category, u64)], total: u64, lang: Lang) {
     let avail_w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 10.0), Sense::hover());
     ui.painter()
@@ -1864,9 +2021,9 @@ fn render_category_bar(ui: &mut egui::Ui, cats: &[(Category, u64)], total: u64) 
                 let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                 ui.painter()
                     .circle_filled(dot.center(), 3.5, Color32::from_rgb(r, g, b));
-                ui.label(RichText::new(cat.label()).size(11.5).color(TEXT_PRIMARY));
+                ui.label(RichText::new(cat.label(lang)).size(11.5).color(TEXT_PRIMARY));
                 ui.label(
-                    RichText::new(format!("{} ({}%)", format_duration(*secs), pct))
+                    RichText::new(format!("{} ({}%)", format_duration(*secs, lang), pct))
                         .font(FontId::new(11.0, FontFamily::Monospace))
                         .color(TEXT_MUTED),
                 );
@@ -1885,6 +2042,7 @@ fn render_day_apps_list(
     expanded_app: &mut Option<String>,
     cat_change: &mut Option<(String, Category)>,
     ignore_exe: &mut Option<String>,
+    lang: Lang,
 ) {
     let mut apps: Vec<(&String, &crate::model::AppEntry)> = day
         .apps
@@ -1895,9 +2053,12 @@ fn render_day_apps_list(
 
     if apps.is_empty() {
         ui.label(
-            RichText::new("Пока нет записанной активности за этот день.")
-                .size(12.5)
-                .color(TEXT_MUTED),
+            RichText::new(lang.pick(
+                "Пока нет записанной активности за этот день.",
+                "No activity recorded for this day yet.",
+            ))
+            .size(12.5)
+            .color(TEXT_MUTED),
         );
         return;
     }
@@ -1911,6 +2072,7 @@ fn render_day_apps_list(
         let has_subs = !app.sub_activities.is_empty();
         let is_expanded = expanded_app.as_deref() == Some(exe.as_str());
         let is_live = live_exe == Some(exe.as_str());
+        let app_name = localize_app_name(exe, &app.display_name, lang);
 
         let row_resp = Frame::none()
             .fill(if is_expanded {
@@ -1940,25 +2102,25 @@ fn render_day_apps_list(
                         ""
                     };
                     ui.label(
-                        RichText::new(format!("{}{}", arrow, app.display_name))
+                        RichText::new(format!("{}{}", arrow, app_name))
                             .size(13.0)
                             .color(TEXT_PRIMARY),
                     )
-                    .on_hover_text(format!("Процесс: {}", exe));
+                    .on_hover_text(format!("{}: {}", lang.pick("Процесс", "Process"), exe));
 
                     // Inline clickable category badge
                     let popup_id = ui.make_persistent_id(("cat_pop_day", exe));
                     let cat_btn = ui
                         .add(
                             egui::Button::new(
-                                RichText::new(cat.label()).size(10.0).color(TEXT_SECONDARY),
+                                RichText::new(cat.label(lang)).size(10.0).color(TEXT_SECONDARY),
                             )
                             .fill(BG_SURFACE)
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .rounding(Rounding::same(4.0))
                             .min_size(Vec2::new(0.0, 18.0)),
                         )
-                        .on_hover_text("Сменить категорию");
+                        .on_hover_text(lang.pick("Сменить категорию", "Change category"));
                     if cat_btn.clicked() {
                         ui.memory_mut(|m| m.toggle_popup(popup_id));
                     }
@@ -1970,7 +2132,7 @@ fn render_day_apps_list(
                         |ui| {
                             ui.set_min_width(110.0);
                             for c in Category::ALL {
-                                if ui.selectable_label(cat == c, c.label()).clicked() {
+                                if ui.selectable_label(cat == c, c.label(lang)).clicked() {
                                     *cat_change = Some(((*exe).clone(), c));
                                 }
                             }
@@ -1987,7 +2149,7 @@ fn render_day_apps_list(
                                 .stroke(Stroke::NONE)
                                 .min_size(Vec2::new(20.0, 20.0)),
                             )
-                            .on_hover_text("Скрыть из статистики");
+                            .on_hover_text(lang.pick("Скрыть из статистики", "Hide from stats"));
                         if hide_btn.clicked() {
                             *ignore_exe = Some((*exe).clone());
                         }
@@ -1999,7 +2161,7 @@ fn render_day_apps_list(
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format_duration_precise(app.seconds))
+                            RichText::new(format_duration_precise(app.seconds, lang))
                                 .font(FontId::new(12.5, FontFamily::Monospace))
                                 .color(TEXT_PRIMARY),
                         );
@@ -2024,10 +2186,14 @@ fn render_day_apps_list(
                     for (sub_name, &sub_secs) in subs.into_iter().take(8) {
                         ui.horizontal(|ui| {
                             ui.add_space(22.0);
-                            ui.label(RichText::new(sub_name).size(11.5).color(TEXT_SECONDARY));
+                            ui.label(
+                                RichText::new(localize_sub_name(sub_name, lang))
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(format_duration_precise(sub_secs))
+                                    RichText::new(format_duration_precise(sub_secs, lang))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
                                         .color(TEXT_MUTED),
                                 );
@@ -2048,7 +2214,7 @@ fn render_day_apps_list(
     }
 }
 
-fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData) {
+fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
     let today = Local::now().date_naive();
     let weeks = 16usize;
     let weekday_from_mon = today.weekday().num_days_from_monday() as i64;
@@ -2071,7 +2237,10 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData) {
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
 
-    let day_labels = ["Пн", "", "Ср", "", "Пт", "", "Вс"];
+    let day_labels = match lang {
+        Lang::Ru => ["Пн", "", "Ср", "", "Пт", "", "Вс"],
+        Lang::En => ["Mon", "", "Wed", "", "Fri", "", "Sun"],
+    };
     for row in 0..7 {
         if !day_labels[row].is_empty() {
             ui.painter().text(
@@ -2138,21 +2307,38 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData) {
                         .filter(|(e, _)| !data.settings.ignored_apps.contains(*e))
                         .max_by_key(|(_, a)| a.seconds)
                 })
-                .map(|(_, a)| format!("\nТоп: {}", a.display_name))
+                .map(|(e, a)| {
+                    format!(
+                        "\n{}: {}",
+                        lang.pick("Топ", "Top"),
+                        localize_app_name(e, &a.display_name, lang)
+                    )
+                })
                 .unwrap_or_default();
-            resp.on_hover_text(format!("{}\n{}{}", key, format_duration(secs), top_app));
+            resp.on_hover_text(format!("{}\n{}{}", key, format_duration(secs, lang), top_app));
         }
     }
 }
 
-fn russian_weekday(d: NaiveDate) -> &'static str {
-    match d.weekday() {
-        chrono::Weekday::Mon => "Пн",
-        chrono::Weekday::Tue => "Вт",
-        chrono::Weekday::Wed => "Ср",
-        chrono::Weekday::Thu => "Чт",
-        chrono::Weekday::Fri => "Пт",
-        chrono::Weekday::Sat => "Сб",
-        chrono::Weekday::Sun => "Вс",
+fn weekday_short(d: NaiveDate, lang: Lang) -> &'static str {
+    match lang {
+        Lang::Ru => match d.weekday() {
+            chrono::Weekday::Mon => "Пн",
+            chrono::Weekday::Tue => "Вт",
+            chrono::Weekday::Wed => "Ср",
+            chrono::Weekday::Thu => "Чт",
+            chrono::Weekday::Fri => "Пт",
+            chrono::Weekday::Sat => "Сб",
+            chrono::Weekday::Sun => "Вс",
+        },
+        Lang::En => match d.weekday() {
+            chrono::Weekday::Mon => "Mon",
+            chrono::Weekday::Tue => "Tue",
+            chrono::Weekday::Wed => "Wed",
+            chrono::Weekday::Thu => "Thu",
+            chrono::Weekday::Fri => "Fri",
+            chrono::Weekday::Sat => "Sat",
+            chrono::Weekday::Sun => "Sun",
+        },
     }
 }
