@@ -5,7 +5,6 @@ mod model;
 mod tracker;
 mod tray;
 mod ui;
-mod updater;
 mod win_api;
 
 use eframe::egui;
