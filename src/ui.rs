@@ -17,11 +17,13 @@ use crate::model::{
 };
 use crate::tracker::SharedState;
 use crate::tray::{AppTray, TrayAction};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use crate::updater::{open_url, UpdaterHandle};
 use crate::win_api::{
-    apply_dwm_style, hide_hwnd, is_autostart_enabled, set_autostart, show_hwnd,
-    SingleInstanceGuard,
+    apply_dwm_style, hide_hwnd, is_autostart_enabled, is_window_visible, park_hwnd_offscreen,
+    position_hwnd_on_cursor_monitor, set_autostart, show_hwnd_on_cursor_monitor,
+    spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 // Monochrome Glass Palette
 const BG_CANVAS: Color32 = Color32::from_rgb(9, 9, 11); // #09090B
@@ -76,10 +78,17 @@ pub struct MonotrackApp {
     state: Arc<SharedState>,
     _instance_guard: Arc<SingleInstanceGuard>,
     tray: Option<AppTray>,
+    updater: UpdaterHandle,
     hwnd: isize,
     tab: Tab,
     visible: Arc<AtomicBool>,
+    show_requested: Arc<AtomicBool>,
     dwm_applied: bool,
+    startup_stage: u8,
+    hide_after_first_frame: bool,
+    was_visible: bool,
+    pending_reveal: bool,
+    repaint_burst: u8,
     // Today tab day navigation (0 = today, 1 = yesterday, ...)
     day_offset: u64,
     // Apps tab state
@@ -112,47 +121,102 @@ impl MonotrackApp {
             })
             .unwrap_or(0);
 
-        apply_dwm_style(hwnd);
+        if start_minimized {
+            park_hwnd_offscreen(hwnd);
+        } else {
+            position_hwnd_on_cursor_monitor(hwnd);
+            apply_dwm_style(hwnd);
+        }
 
         let visible = Arc::new(AtomicBool::new(!start_minimized));
+        let show_requested = Arc::new(AtomicBool::new(false));
         let init_lang = state
             .data
             .lock()
             .map(|d| d.settings.lang)
             .unwrap_or_default();
-        let tray = AppTray::new(cc.egui_ctx.clone(), visible.clone(), hwnd, init_lang).ok();
+        let tray = AppTray::new(
+            cc.egui_ctx.clone(),
+            visible.clone(),
+            show_requested.clone(),
+            hwnd,
+            init_lang,
+        )
+        .ok();
+
+        let updater = {
+            let st_en = state.clone();
+            let st_stop = state.clone();
+            let vis_u = visible.clone();
+            let ctx_u = cc.egui_ctx.clone();
+            UpdaterHandle::spawn(
+                "panicattack123123/monotrack",
+                env!("CARGO_PKG_VERSION"),
+                move || {
+                    st_en
+                        .data
+                        .lock()
+                        .map(|d| d.settings.check_updates)
+                        .unwrap_or(true)
+                },
+                move || st_stop.stop.load(Ordering::Relaxed),
+                move || {
+                    if vis_u.load(Ordering::Relaxed) {
+                        ctx_u.request_repaint();
+                    }
+                },
+            )
+        };
+
         let autostart_cached = is_autostart_enabled();
 
         let guard = Arc::new(instance_guard);
-        // Background thread that directly shows HWND via Win32 when another instance launches!
+        // Background thread that wakes UI for a clean 1-frame reveal when another instance launches
         {
             let g = guard.clone();
             let ctx = cc.egui_ctx.clone();
             let st = state.clone();
             let vis = visible.clone();
+            let req = show_requested.clone();
             std::thread::spawn(move || {
                 while !st.stop.load(Ordering::Relaxed) {
                     if g.wait_show_requested(150) {
+                        req.store(true, Ordering::Relaxed);
                         vis.store(true, Ordering::Relaxed);
-                        show_hwnd(hwnd);
+                        wake_hidden_hwnd(hwnd);
                         ctx.request_repaint();
                     }
                 }
             });
         }
 
-        if start_minimized {
-            hide_hwnd(hwnd);
-        }
+        spawn_hidden_poll_guard(
+            hwnd,
+            {
+                let v = visible.clone();
+                move || v.load(Ordering::Relaxed)
+            },
+            {
+                let st = state.clone();
+                move || st.stop.load(Ordering::Relaxed)
+            },
+        );
 
         Self {
             state,
             _instance_guard: guard,
             tray,
+            updater,
             hwnd,
             tab: Tab::Today,
             visible,
-            dwm_applied: true,
+            show_requested,
+            dwm_applied: !start_minimized,
+            startup_stage: 0,
+            hide_after_first_frame: start_minimized,
+            was_visible: !start_minimized,
+            pending_reveal: false,
+            repaint_burst: if start_minimized { 0 } else { 2 },
             day_offset: 0,
             apps_period: AppsPeriod::Today,
             apps_search: String::new(),
@@ -181,10 +245,22 @@ impl MonotrackApp {
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.visible.store(show, Ordering::Relaxed);
         if show {
-            show_hwnd(self.hwnd);
-            ctx.request_repaint();
-            self.dwm_applied = false;
+            if !self.was_visible || !is_window_visible(self.hwnd) {
+                self.was_visible = true;
+                self.pending_reveal = true;
+                self.dwm_applied = false;
+                ctx.request_repaint();
+            } else {
+                show_hwnd_on_cursor_monitor(self.hwnd, false);
+                apply_dwm_style(self.hwnd);
+                self.dwm_applied = true;
+                self.repaint_burst = 2;
+                ctx.request_repaint();
+            }
         } else {
+            self.was_visible = false;
+            self.pending_reveal = false;
+            self.repaint_burst = 0;
             hide_hwnd(self.hwnd);
         }
     }
@@ -258,11 +334,12 @@ impl MonotrackApp {
         if ctx.wants_keyboard_input() {
             return;
         }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.set_visible(ctx, false);
+            return;
+        }
         ctx.input(|i| {
-            if i.key_pressed(Key::Escape) {
-                self.visible.store(false, Ordering::Relaxed);
-                hide_hwnd(self.hwnd);
-            } else if i.key_pressed(Key::Num1) {
+            if i.key_pressed(Key::Num1) {
                 self.tab = Tab::Today;
             } else if i.key_pressed(Key::Num2) {
                 self.tab = Tab::Apps;
@@ -324,29 +401,100 @@ fn configure_fonts_and_style(ctx: &egui::Context) {
 }
 
 impl eframe::App for MonotrackApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_CANVAS.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray_and_signals(ctx);
+        if self.force_quit {
+            return;
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.set_visible(ctx, false);
         }
 
-        let is_vis = self.visible.load(Ordering::Relaxed);
-        if is_vis && !self.dwm_applied {
+        let mut is_vis = self.visible.load(Ordering::Relaxed);
+
+        // Detect visibility transition triggered from tray/single-instance thread:
+        // render 1 fresh UI frame while still hidden, then reveal on the very next frame so
+        // DWM never flashes a stale/black OpenGL back-buffer.
+        if self.startup_stage >= 2 {
+            let show_req = self.show_requested.swap(false, Ordering::Relaxed);
+            if show_req && is_vis {
+                if !is_window_visible(self.hwnd) {
+                    self.was_visible = true;
+                    self.pending_reveal = true;
+                    self.dwm_applied = false;
+                } else {
+                    self.was_visible = true;
+                    show_hwnd_on_cursor_monitor(self.hwnd, false);
+                    apply_dwm_style(self.hwnd);
+                    self.dwm_applied = true;
+                    self.repaint_burst = 2;
+                }
+            } else if is_vis && !self.was_visible {
+                self.was_visible = true;
+                self.pending_reveal = true;
+                self.dwm_applied = false;
+            } else if !is_vis && self.was_visible {
+                self.was_visible = false;
+                self.pending_reveal = false;
+                self.repaint_burst = 0;
+                hide_hwnd(self.hwnd);
+            } else if self.pending_reveal && is_vis {
+                self.pending_reveal = false;
+                show_hwnd_on_cursor_monitor(self.hwnd, false);
+                apply_dwm_style(self.hwnd);
+                self.dwm_applied = true;
+                self.repaint_burst = 3;
+            }
+        }
+
+        // eframe 0.29 always calls window.set_visible(true) right after Frame 0.
+        // Always paint full UI on Frame 0 (even when --minimized, parked offscreen) so
+        // the GL swapchain is immediately valid and never solid black.
+        let mut force_render_frame = false;
+        if self.startup_stage == 0 {
+            force_render_frame = true;
+            if self.hide_after_first_frame {
+                self.startup_stage = 2;
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.visible.store(false, Ordering::Relaxed);
+                is_vis = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            } else {
+                self.startup_stage = 1;
+                ctx.request_repaint();
+            }
+        } else if self.startup_stage == 1 {
+            self.startup_stage = 2;
+            show_hwnd_on_cursor_monitor(self.hwnd, false);
+            apply_dwm_style(self.hwnd);
+            self.dwm_applied = true;
+            self.was_visible = true;
+            self.repaint_burst = 2;
+        }
+
+        if is_vis && !self.pending_reveal && !self.dwm_applied {
             apply_dwm_style(self.hwnd);
             self.dwm_applied = true;
         }
 
-        if is_vis {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
-            return;
+        if is_vis && !self.pending_reveal {
+            self.handle_shortcuts(ctx);
+            is_vis = self.visible.load(Ordering::Relaxed);
+            if is_vis {
+                handle_frameless_resize(ctx);
+            }
         }
 
-        self.handle_shortcuts(ctx);
-        handle_frameless_resize(ctx);
+        if !is_vis && !force_render_frame {
+            return;
+        }
 
         if let Some((_, t)) = &self.status_toast {
             if t.elapsed() > Duration::from_secs(3) {
@@ -389,7 +537,7 @@ impl eframe::App for MonotrackApp {
 
             if let Some((ref msg, _)) = self.status_toast {
                 let area = egui::Area::new(egui::Id::new("toast"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -16.0));
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -14.0));
                 area.show(ctx, |ui| {
                     Frame::none()
                         .fill(BG_SURFACE)
@@ -397,11 +545,34 @@ impl eframe::App for MonotrackApp {
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(msg).size(12.0).color(TEXT_PRIMARY));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(msg).size(12.0).color(TEXT_PRIMARY),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
                         });
                 });
             }
         });
+
+        // Gate all repaints strictly on visible / startup / pending reveal
+        if self.force_quit {
+            // Exiting
+        } else if self.pending_reveal {
+            ctx.request_repaint();
+            wake_hidden_hwnd(self.hwnd);
+        } else if self.startup_stage < 2 {
+            ctx.request_repaint();
+        } else if self.repaint_burst > 0 {
+            self.repaint_burst -= 1;
+            ctx.request_repaint();
+        } else if is_vis
+            && self.visible.load(Ordering::Relaxed)
+            && is_window_visible(self.hwnd)
+        {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
     }
 }
 
@@ -439,36 +610,52 @@ fn handle_frameless_resize(ctx: &egui::Context) {
 
 impl MonotrackApp {
     fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, live: &LiveSnapshot) {
-        let header_height = 48.0;
-        let (header_rect, header_resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), header_height),
-            Sense::click_and_drag(),
-        );
-
-        if header_resp.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
+        let header_height = 46.0;
+        let header_w = ui.available_width();
+        let (header_rect, _) =
+            ui.allocate_exact_size(Vec2::new(header_w, header_height), Sense::hover());
 
         ui.painter().rect_filled(header_rect, 0.0, BG_CANVAS);
 
+        let (lang, skipped_tag) = self
+            .state
+            .data
+            .lock()
+            .map(|d| (d.settings.lang, d.settings.skipped_update_tag.clone()))
+            .unwrap_or_else(|_| (Lang::default(), String::new()));
+
+        let upd_badge = self.updater.snapshot().info.and_then(|info| {
+            if info.is_newer && info.latest_tag != skipped_tag {
+                Some(info)
+            } else {
+                None
+            }
+        });
+
         let mut child_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(header_rect.shrink2(Vec2::new(18.0, 0.0)))
+                .max_rect(header_rect.shrink2(Vec2::new(14.0, 0.0)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
 
-        // Brand
-        child_ui.label(
-            RichText::new("monotrack")
-                .font(FontId::new(14.5, FontFamily::Monospace))
-                .color(TEXT_PRIMARY)
-                .strong(),
-        );
+        // Draggable brand label
+        let brand_resp = child_ui
+            .add(
+                egui::Label::new(
+                    RichText::new("monotrack")
+                        .font(FontId::new(14.0, FontFamily::Monospace))
+                        .color(TEXT_PRIMARY)
+                        .strong(),
+                )
+                .sense(Sense::drag()),
+            );
+        if brand_resp.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
 
-        child_ui.add_space(10.0);
+        child_ui.add_space(6.0);
 
-        let lang = self.lang();
-        // Live status pill
+        // Live status pill (bounded width so it never collides with tabs at 780px)
         let app_disp = localize_app_name(&live.current_exe, &live.current_app_display, lang);
         let (dot_color, status_text) = match live.status {
             LiveStatus::Active => (
@@ -486,7 +673,14 @@ impl MonotrackApp {
             LiveStatus::Paused => (TEXT_MUTED, lang.pick("пауза", "paused").to_string()),
         };
 
-        Frame::none()
+        let right_reserve = match lang {
+            Lang::Ru => 444.0,
+            Lang::En => 344.0,
+        } + if upd_badge.is_some() { 76.0 } else { 0.0 };
+        let max_pill_text_w =
+            (header_w - 28.0 - 88.0 - 30.0 - 16.0 - right_reserve).clamp(48.0, 185.0);
+
+        let pill_resp = Frame::none()
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .rounding(Rounding::same(10.0))
@@ -497,20 +691,34 @@ impl MonotrackApp {
                     let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
                     ui.painter()
                         .circle_filled(dot_rect.center(), 3.0, dot_color);
-                    let truncated = if status_text.chars().count() > 20 {
-                        format!("{}…", status_text.chars().take(19).collect::<String>())
-                    } else {
-                        status_text
-                    };
-                    ui.label(RichText::new(truncated).size(11.5).color(TEXT_SECONDARY));
-                });
-            });
+                    truncated_label(
+                        ui,
+                        &status_text,
+                        FontId::new(11.5, FontFamily::Proportional),
+                        TEXT_SECONDARY,
+                        max_pill_text_w,
+                        Sense::drag(),
+                    )
+                    .on_hover_text(&status_text)
+                })
+                .inner
+            })
+            .inner;
+        if pill_resp.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
 
-        // Right-aligned tabs & window controls
+        // Right-aligned controls, quiet update pill, tabs, and middle drag spacer
         child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
 
-            if header_icon_btn(ui, "×", lang.pick("Свернуть в трей (Esc)", "Minimize to tray (Esc)")).clicked() {
+            if header_icon_btn(
+                ui,
+                "×",
+                lang.pick("Свернуть в трей (Esc)", "Minimize to tray (Esc)"),
+            )
+            .clicked()
+            {
                 self.set_visible(ctx, false);
             }
             if header_icon_btn(ui, "—", lang.pick("Свернуть", "Minimize")).clicked() {
@@ -527,30 +735,64 @@ impl MonotrackApp {
                 self.state.paused.store(!paused, Ordering::Relaxed);
             }
 
-            ui.add_space(10.0);
+            // Quiet Option B update badge (zero popups)
+            if let Some(info) = upd_badge {
+                let upd_btn = egui::Button::new(
+                    RichText::new(format!("↑ {}", info.latest_tag))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_PRIMARY),
+                )
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .rounding(Rounding::same(6.0))
+                .min_size(Vec2::new(0.0, 24.0));
+                let resp = ui.add(upd_btn).on_hover_text(lang.pick(
+                    "Доступно обновление на GitHub Releases — открыть",
+                    "New release available on GitHub — click to open",
+                ));
+                if resp.clicked() {
+                    open_url(&info.release_url);
+                }
+            }
 
-            let tabs = [
-                (Tab::Settings, lang.pick("Настройки", "Settings")),
-                (Tab::Activity, lang.pick("Активность", "Activity")),
-                (Tab::Week, lang.pick("Неделя", "Week")),
-                (Tab::Apps, lang.pick("Приложения", "Apps")),
-                (Tab::Today, lang.pick("Сегодня", "Today")),
-            ];
-            for (t, label) in tabs {
-                let active = self.tab == t;
-                let fill = if active {
-                    Color32::from_rgb(245, 245, 248)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let text_col = if active { BG_CANVAS } else { TEXT_SECONDARY };
-                let btn = egui::Button::new(RichText::new(label).size(12.0).color(text_col))
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(7.0))
-                    .min_size(Vec2::new(0.0, 26.0));
-                if ui.add(btn).clicked() {
-                    self.tab = t;
+            ui.add_space(6.0);
+
+            ui.scope(|ui| {
+                ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let tabs = [
+                    (Tab::Settings, lang.pick("Настройки", "Settings")),
+                    (Tab::Activity, lang.pick("Активность", "Activity")),
+                    (Tab::Week, lang.pick("Неделя", "Week")),
+                    (Tab::Apps, lang.pick("Приложения", "Apps")),
+                    (Tab::Today, lang.pick("Сегодня", "Today")),
+                ];
+                for (t, label) in tabs {
+                    let active = self.tab == t;
+                    let fill = if active {
+                        Color32::from_rgb(245, 245, 248)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let text_col = if active { BG_CANVAS } else { TEXT_SECONDARY };
+                    let btn = egui::Button::new(RichText::new(label).size(11.5).color(text_col))
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(0.0, 25.0));
+                    if ui.add(btn).clicked() {
+                        self.tab = t;
+                    }
+                }
+            });
+
+            // Remaining header space acts as window drag handle
+            let avail = ui.available_size();
+            if avail.x > 8.0 {
+                let (_, drag_r) =
+                    ui.allocate_exact_size(Vec2::new(avail.x, 26.0), Sense::drag());
+                if drag_r.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
             }
         });
@@ -570,6 +812,7 @@ impl MonotrackApp {
         let view_key = view_date.format("%Y-%m-%d").to_string();
         let is_today = self.day_offset == 0;
         let day_stats = data_guard.days.get(&view_key).cloned().unwrap_or_default();
+        let visible_day_total = day_stats.visible_total_seconds(&data_guard.settings.ignored_apps);
 
         // Subtle day navigation bar
         ui.horizontal(|ui| {
@@ -607,11 +850,11 @@ impl MonotrackApp {
             if goal_mins > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let goal_secs = goal_mins as u64 * 60;
-                    let pct = (day_stats.total_seconds as f64 / goal_secs as f64 * 100.0).round() as u32;
+                    let pct = (visible_day_total as f64 / goal_secs as f64 * 100.0).round() as u32;
                     let lbl = format!(
                         "{}: {} / {} ({}%)",
                         lang.pick("лимит", "goal"),
-                        format_duration(day_stats.total_seconds, lang),
+                        format_duration(visible_day_total, lang),
                         format_duration(goal_secs, lang),
                         pct
                     );
@@ -648,8 +891,8 @@ impl MonotrackApp {
         let (top_cat_name, top_cat_sub) = cat_totals
             .first()
             .map(|(cat, secs)| {
-                let pct = if day_stats.total_seconds > 0 {
-                    (*secs as f64 / day_stats.total_seconds as f64 * 100.0).round() as u32
+                let pct = if visible_day_total > 0 {
+                    (*secs as f64 / visible_day_total as f64 * 100.0).round() as u32
                 } else {
                     0
                 };
@@ -675,7 +918,7 @@ impl MonotrackApp {
         // 4 KPI Cards Row
         let avail = ui.available_width();
         let gap = 10.0;
-        let card_w = ((avail - gap * 3.0) / 4.0).max(140.0);
+        let card_w = ((avail - gap * 3.0) / 4.0).max(100.0);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -687,7 +930,7 @@ impl MonotrackApp {
                 } else {
                     lang.pick("ЗА ЭТОТ ДЕНЬ", "DAY TOTAL")
                 },
-                &format_duration_precise(day_stats.total_seconds, lang),
+                &format_duration_precise(visible_day_total, lang),
                 &avg_sub,
             );
             kpi_card(
@@ -768,7 +1011,7 @@ impl MonotrackApp {
         ui.add_space(14.0);
 
         // Category Bar
-        if !cat_totals.is_empty() && day_stats.total_seconds > 0 {
+        if !cat_totals.is_empty() && visible_day_total > 0 {
             glass_card(ui, |ui| {
                 ui.label(
                     RichText::new(lang.pick("КАТЕГОРИИ", "CATEGORIES"))
@@ -777,7 +1020,7 @@ impl MonotrackApp {
                         .strong(),
                 );
                 ui.add_space(8.0);
-                render_category_bar(ui, &cat_totals, day_stats.total_seconds, lang);
+                render_category_bar(ui, &cat_totals, visible_day_total, lang);
             });
             ui.add_space(14.0);
         }
@@ -946,7 +1189,7 @@ impl MonotrackApp {
                 let is_expanded = self.expanded_app.as_deref() == Some(app.exe.as_str());
                 let app_name = localize_app_name(&app.exe, &app.display_name, lang);
 
-                let row = Frame::none()
+                Frame::none()
                     .fill(if is_expanded {
                         BG_SURFACE
                     } else {
@@ -955,6 +1198,8 @@ impl MonotrackApp {
                     .rounding(Rounding::same(7.0))
                     .inner_margin(Margin::symmetric(8.0, 7.0))
                     .show(ui, |ui| {
+                        let row_w = ui.available_width();
+                        let max_name_w = (row_w - 315.0).max(90.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("{:02}", idx + 1))
@@ -973,14 +1218,31 @@ impl MonotrackApp {
                             } else {
                                 ""
                             };
-                            let name_resp = ui
-                                .label(
-                                    RichText::new(format!("{}{}", arrow, app_name))
-                                        .size(13.0)
-                                        .color(TEXT_PRIMARY),
+                            let display_title = format!("{}{}", arrow, app_name);
+                            let mut name_resp = truncated_label(
+                                ui,
+                                &display_title,
+                                FontId::new(13.0, FontFamily::Proportional),
+                                TEXT_PRIMARY,
+                                max_name_w,
+                                if has_subs { Sense::click() } else { Sense::hover() },
+                            );
+                            if has_subs {
+                                name_resp = name_resp.on_hover_cursor(CursorIcon::PointingHand);
+                            }
+                            let name_tip = if has_subs {
+                                format!(
+                                    "{}\n{}: {}\n{}",
+                                    app_name,
+                                    lang.pick("Процесс", "Process"),
+                                    app.exe,
+                                    lang.pick("Клик — раскрыть сайты", "Click to expand sites")
                                 )
-                                .on_hover_text(format!("{}: {}", lang.pick("Процесс", "Process"), app.exe));
-                            if has_subs && name_resp.interact(Sense::click()).clicked() {
+                            } else {
+                                format!("{}\n{}: {}", app_name, lang.pick("Процесс", "Process"), app.exe)
+                            };
+                            name_resp = name_resp.on_hover_text(name_tip);
+                            if has_subs && name_resp.clicked() {
                                 if is_expanded {
                                     self.expanded_app = None;
                                 } else {
@@ -1100,17 +1362,23 @@ impl MonotrackApp {
                         // Expandable sub-activities (browser sites)
                         if is_expanded && has_subs {
                             ui.add_space(8.0);
+                            let sub_max_w = (avail - 110.0).max(100.0);
                             let mut subs: Vec<(&String, &u64)> =
                                 app.sub_activities.iter().collect();
                             subs.sort_by(|a, b| b.1.cmp(a.1));
                             for (sub_name, &sub_secs) in subs.into_iter().take(10) {
+                                let sub_disp = localize_sub_name(sub_name, lang);
                                 ui.horizontal(|ui| {
                                     ui.add_space(22.0);
-                                    ui.label(
-                                        RichText::new(localize_sub_name(sub_name, lang))
-                                            .size(11.5)
-                                            .color(TEXT_SECONDARY),
-                                    );
+                                    truncated_label(
+                                        ui,
+                                        &sub_disp,
+                                        FontId::new(11.5, FontFamily::Proportional),
+                                        TEXT_SECONDARY,
+                                        sub_max_w,
+                                        Sense::hover(),
+                                    )
+                                    .on_hover_text(&sub_disp);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
                                             RichText::new(format_duration_precise(sub_secs, lang))
@@ -1121,16 +1389,7 @@ impl MonotrackApp {
                                 });
                             }
                         }
-                    })
-                    .response;
-
-                if has_subs && row.interact(Sense::click()).clicked() {
-                    if is_expanded {
-                        self.expanded_app = None;
-                    } else {
-                        self.expanded_app = Some(app.exe.clone());
-                    }
-                }
+                    });
             }
         });
 
@@ -1182,9 +1441,14 @@ impl MonotrackApp {
 
         let last7 = data_guard.last_n_days(7);
         let week_total: u64 = last7.iter().map(|(_, _, s)| *s).sum();
-        let active_count = last7.iter().filter(|(_, _, s)| *s > 0).count().max(1) as u64;
-        let week_avg = week_total / active_count;
-        let max_day = last7.iter().map(|(_, _, s)| *s).max().unwrap_or(1).max(60);
+        let active_days_count = last7.iter().filter(|(_, _, s)| *s > 0).count() as u64;
+        let week_avg = if active_days_count > 0 {
+            week_total / active_days_count
+        } else {
+            0
+        };
+        let peak_day_secs = last7.iter().map(|(_, _, s)| *s).max().unwrap_or(0);
+        let chart_scale_max = peak_day_secs.max(60);
 
         let selected_key = self
             .selected_week_day
@@ -1192,7 +1456,12 @@ impl MonotrackApp {
             .unwrap_or_else(TrackerData::today_key);
 
         let avail = ui.available_width();
-        let card_w = ((avail - 20.0) / 3.0).max(160.0);
+        let card_w = ((avail - 20.0) / 3.0).max(140.0);
+        let peak_val = if peak_day_secs > 0 {
+            format_duration(peak_day_secs, lang)
+        } else {
+            "—".to_string()
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             kpi_card(
@@ -1207,13 +1476,17 @@ impl MonotrackApp {
                 card_w,
                 lang.pick("В СРЕДНЕМ В ДЕНЬ", "DAILY AVERAGE"),
                 &format_duration(week_avg, lang),
-                &format!("{} {}", lang.pick("активных дней:", "active days:"), active_count),
+                &format!(
+                    "{} {}",
+                    lang.pick("активных дней:", "active days:"),
+                    active_days_count
+                ),
             );
             kpi_card(
                 ui,
                 card_w,
                 lang.pick("ПИКОВЫЙ ДЕНЬ", "PEAK DAY"),
-                &format_duration(max_day, lang),
+                &peak_val,
                 lang.pick("максимум за неделю", "week maximum"),
             );
         });
@@ -1260,7 +1533,7 @@ impl MonotrackApp {
                 }
 
                 let is_sel = key == &selected_key;
-                let frac = (*secs as f32 / max_day as f32).clamp(0.0, 1.0);
+                let frac = (*secs as f32 / chart_scale_max as f32).clamp(0.0, 1.0);
                 let fill_h = if *secs > 0 {
                     (frac * (chart_h - 18.0)).max(6.0)
                 } else {
@@ -1318,6 +1591,8 @@ impl MonotrackApp {
             .get(&selected_key)
             .cloned()
             .unwrap_or_default();
+        let selected_visible_total =
+            day_stats.visible_total_seconds(&data_guard.settings.ignored_apps);
         let mut cat_change = None;
         let mut ignore_exe = None;
 
@@ -1331,7 +1606,7 @@ impl MonotrackApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format_duration_precise(day_stats.total_seconds, lang))
+                        RichText::new(format_duration_precise(selected_visible_total, lang))
                             .font(FontId::new(12.0, FontFamily::Monospace))
                             .color(TEXT_PRIMARY),
                     );
@@ -1361,12 +1636,16 @@ impl MonotrackApp {
         };
         let lang = data_guard.settings.lang;
 
-        let total_all_secs: u64 = data_guard.days.values().map(|d| d.total_seconds).sum();
+        let total_all_secs: u64 = data_guard
+            .days
+            .values()
+            .map(|d| d.visible_total_seconds(&data_guard.settings.ignored_apps))
+            .sum();
         let streak = data_guard.streak_days();
         let tracked_days = data_guard
             .days
             .values()
-            .filter(|d| d.total_seconds >= 60)
+            .filter(|d| d.visible_total_seconds(&data_guard.settings.ignored_apps) >= 60)
             .count();
 
         let mut all_apps: BTreeMap<String, (String, u64)> = BTreeMap::new();
@@ -1577,24 +1856,32 @@ impl MonotrackApp {
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Медиа-исключение для AFK",
-                                "Media AFK bypass",
-                            ))
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Продолжать считать время при просмотре фильмов (MPC-BE, Jellyfin, YouTube) или если играет звук",
-                                "Keep counting time when watching videos (MPC-BE, Jellyfin, YouTube) or while audio plays",
-                            ))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                        );
-                    });
+                    let text_w = (ui.available_width() - 44.0).max(180.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(lang.pick(
+                                    "Медиа-исключение для AFK",
+                                    "Media AFK bypass",
+                                ))
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(lang.pick(
+                                        "Продолжать считать время при просмотре фильмов (MPC-BE, Jellyfin, YouTube) или если играет звук",
+                                        "Keep counting time when watching videos (MPC-BE, Jellyfin, YouTube) or while audio plays",
+                                    ))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .checkbox(&mut data.settings.media_afk_bypass, "")
@@ -1681,21 +1968,29 @@ impl MonotrackApp {
             ui.add_space(12.0);
 
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(lang.pick("Автозагрузка с Windows", "Launch with Windows"))
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(lang.pick(
-                            "Тихий запуск в трее при старте системы (--minimized)",
-                            "Start silently in system tray on login (--minimized)",
-                        ))
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                    );
-                });
+                let text_w = (ui.available_width() - 44.0).max(180.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.label(
+                            RichText::new(lang.pick("Автозагрузка с Windows", "Launch with Windows"))
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(lang.pick(
+                                    "Тихий запуск в трее при старте системы (--minimized)",
+                                    "Start silently in system tray on login (--minimized)",
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut auto = self.autostart_cached;
                     if ui.checkbox(&mut auto, "").changed() {
@@ -1718,10 +2013,155 @@ impl MonotrackApp {
                 });
             });
 
-            ui.add_space(14.0);
+            ui.add_space(10.0);
+
+            // Silent update check toggle + inline status row
+            let (mut check_upd, skipped_tag) = self
+                .state
+                .data
+                .lock()
+                .map(|d| (d.settings.check_updates, d.settings.skipped_update_tag.clone()))
+                .unwrap_or((true, String::new()));
+            let mut upd_setting_changed = false;
+            let mut skip_tag_to_save: Option<String> = None;
 
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                let text_w = (ui.available_width() - 44.0).max(180.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Тихая проверка обновлений",
+                                "Silent update check",
+                            ))
+                            .size(13.0)
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(lang.pick(
+                                    "Без всплывающих окон — показывает аккуратный бейдж в шапке при выходе нового релиза",
+                                    "No popups — shows a subtle top-bar badge when a newer GitHub release is available",
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.checkbox(&mut check_upd, "").changed() {
+                        upd_setting_changed = true;
+                    }
+                });
+            });
+
+            let upd = self.updater.snapshot();
+            ui.add_space(8.0);
+            Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    ui.horizontal(|ui| {
+                        let status_txt = if upd.checking {
+                            lang.pick("Проверка GitHub Releases…", "Checking GitHub Releases…")
+                                .to_string()
+                        } else if let Some(ref info) = upd.info {
+                            if info.is_newer {
+                                format!(
+                                    "{} {} ({} v{})",
+                                    lang.pick("Доступен релиз", "Release available"),
+                                    info.latest_tag,
+                                    lang.pick("текущая", "current"),
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                            } else {
+                                format!(
+                                    "v{} · {}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    lang.pick("актуальная версия", "up to date")
+                                )
+                            }
+                        } else if upd.last_error.is_some() {
+                            lang.pick(
+                                "Не удалось проверить обновления",
+                                "Could not reach GitHub",
+                            )
+                            .to_string()
+                        } else {
+                            format!("v{}", env!("CARGO_PKG_VERSION"))
+                        };
+                        let has_newer = upd.info.as_ref().is_some_and(|i| i.is_newer);
+                        let status_max_w = if has_newer {
+                            (row_w - 295.0).max(120.0)
+                        } else {
+                            (row_w - 110.0).max(160.0)
+                        };
+                        truncated_label(
+                            ui,
+                            &status_txt,
+                            FontId::new(11.5, FontFamily::Monospace),
+                            TEXT_SECONDARY,
+                            status_max_w,
+                            Sense::hover(),
+                        )
+                        .on_hover_text(&status_txt);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_btn(
+                                ui,
+                                lang.pick("Проверить", "Check now"),
+                                !upd.checking,
+                            ) {
+                                self.updater.check_now();
+                            }
+                            if let Some(ref info) = upd.info {
+                                if info.is_newer {
+                                    if primary_pill_btn(
+                                        ui,
+                                        lang.pick("Открыть релиз", "Open release"),
+                                        true,
+                                    ) {
+                                        open_url(&info.release_url);
+                                    }
+                                    let skipped = info.latest_tag == skipped_tag;
+                                    if !skipped
+                                        && ghost_btn(
+                                            ui,
+                                            lang.pick("Скрыть", "Skip"),
+                                            true,
+                                        )
+                                    {
+                                        skip_tag_to_save = Some(info.latest_tag.clone());
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+
+            if upd_setting_changed || skip_tag_to_save.is_some() {
+                if let Ok(mut data) = self.state.data.lock() {
+                    if upd_setting_changed {
+                        data.settings.check_updates = check_upd;
+                    }
+                    if let Some(tag) = skip_tag_to_save {
+                        data.settings.skipped_update_tag = tag;
+                    }
+                }
+                self.state.save_now();
+            }
+
+            ui.add_space(14.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
                 if mono_button(ui, lang.pick("Открыть папку данных", "Open data folder")).clicked() {
                     let dir = TrackerData::data_dir();
@@ -1754,17 +2194,21 @@ impl MonotrackApp {
             });
 
             ui.add_space(10.0);
-            ui.label(
-                RichText::new(format!(
-                    "{}: {}",
-                    lang.pick(
-                        "Хоткеи: 1–5 вкладки · Esc свернуть в трей · База",
-                        "Hotkeys: 1–5 tabs · Esc minimize to tray · DB",
-                    ),
-                    TrackerData::data_file().display()
-                ))
-                .font(FontId::new(11.0, FontFamily::Monospace))
-                .color(TEXT_MUTED),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "monotrack v{} · {}: {}",
+                        env!("CARGO_PKG_VERSION"),
+                        lang.pick(
+                            "Хоткеи: 1–5 вкладки · Esc свернуть в трей · База",
+                            "Hotkeys: 1–5 tabs · Esc minimize to tray · DB",
+                        ),
+                        TrackerData::data_file().display()
+                    ))
+                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+                )
+                .wrap(),
             );
         });
     }
@@ -1773,14 +2217,70 @@ impl MonotrackApp {
 fn header_icon_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
     let btn = egui::Button::new(
         RichText::new(label)
-            .font(FontId::new(13.0, FontFamily::Monospace))
+            .font(FontId::new(12.5, FontFamily::Monospace))
             .color(TEXT_SECONDARY),
     )
     .fill(Color32::TRANSPARENT)
     .stroke(Stroke::NONE)
     .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(26.0, 26.0));
+    .min_size(Vec2::new(24.0, 24.0));
     ui.add(btn).on_hover_text(tooltip)
+}
+
+fn primary_pill_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.5, FontFamily::Proportional))
+            .color(if enabled { BG_CANVAS } else { TEXT_MUTED })
+            .strong(),
+    )
+    .fill(if enabled { TEXT_PRIMARY } else { BG_SURFACE })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if enabled { TEXT_PRIMARY } else { BORDER_SUBTLE },
+    ))
+    .rounding(Rounding::same(7.0))
+    .min_size(Vec2::new(0.0, 25.0));
+    ui.add_enabled(enabled, btn).clicked()
+}
+
+fn ghost_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.5, FontFamily::Proportional))
+            .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+    )
+    .fill(BG_CARD)
+    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+    .rounding(Rounding::same(6.0))
+    .min_size(Vec2::new(0.0, 25.0));
+    ui.add_enabled(enabled, btn).clicked()
+}
+
+/// Renders a single-line label that shrinks to its natural text width and cleanly ellipsizes at `max_width`.
+fn truncated_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    max_width: f32,
+    sense: Sense,
+) -> egui::Response {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(24.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.add(egui::Label::new(job).sense(sense))
 }
 
 fn small_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -1830,6 +2330,7 @@ fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 
 fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) {
     let inner_w = (width - 30.0).max(80.0);
+    let val_size = if value.chars().count() > 11 { 16.5 } else { 18.0 };
     Frame::none()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1838,17 +2339,40 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
+            ui.set_min_height(60.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(title).size(10.0).color(TEXT_MUTED).strong());
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(value)
-                        .font(FontId::new(19.0, FontFamily::Monospace))
-                        .color(TEXT_PRIMARY)
-                        .strong(),
+                truncated_label(
+                    ui,
+                    title,
+                    FontId::new(10.0, FontFamily::Proportional),
+                    TEXT_MUTED,
+                    inner_w,
+                    Sense::hover(),
                 );
+                ui.add_space(4.0);
+                let val_resp = truncated_label(
+                    ui,
+                    value,
+                    FontId::new(val_size, FontFamily::Monospace),
+                    TEXT_PRIMARY,
+                    inner_w,
+                    Sense::hover(),
+                );
+                if value.chars().count() > 10 {
+                    val_resp.on_hover_text(value);
+                }
                 ui.add_space(2.0);
-                ui.label(RichText::new(sub).size(11.0).color(TEXT_SECONDARY));
+                let sub_resp = truncated_label(
+                    ui,
+                    sub,
+                    FontId::new(11.0, FontFamily::Proportional),
+                    TEXT_SECONDARY,
+                    inner_w,
+                    Sense::hover(),
+                );
+                if sub.chars().count() > 16 {
+                    sub_resp.on_hover_text(sub);
+                }
             });
         });
 }
@@ -2074,7 +2598,7 @@ fn render_day_apps_list(
         let is_live = live_exe == Some(exe.as_str());
         let app_name = localize_app_name(exe, &app.display_name, lang);
 
-        let row_resp = Frame::none()
+        Frame::none()
             .fill(if is_expanded {
                 BG_SURFACE
             } else {
@@ -2083,6 +2607,8 @@ fn render_day_apps_list(
             .rounding(Rounding::same(7.0))
             .inner_margin(Margin::symmetric(8.0, 6.0))
             .show(ui, |ui| {
+                let row_w = ui.available_width();
+                let max_name_w = (row_w - 255.0).max(100.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{:02}", idx + 1))
@@ -2101,12 +2627,37 @@ fn render_day_apps_list(
                     } else {
                         ""
                     };
-                    ui.label(
-                        RichText::new(format!("{}{}", arrow, app_name))
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
-                    )
-                    .on_hover_text(format!("{}: {}", lang.pick("Процесс", "Process"), exe));
+                    let display_title = format!("{}{}", arrow, app_name);
+                    let mut name_resp = truncated_label(
+                        ui,
+                        &display_title,
+                        FontId::new(13.0, FontFamily::Proportional),
+                        TEXT_PRIMARY,
+                        max_name_w,
+                        if has_subs { Sense::click() } else { Sense::hover() },
+                    );
+                    if has_subs {
+                        name_resp = name_resp.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    let name_tip = if has_subs {
+                        format!(
+                            "{}\n{}: {}\n{}",
+                            app_name,
+                            lang.pick("Процесс", "Process"),
+                            exe,
+                            lang.pick("Клик — раскрыть сайты", "Click to expand sites")
+                        )
+                    } else {
+                        format!("{}\n{}: {}", app_name, lang.pick("Процесс", "Process"), exe)
+                    };
+                    name_resp = name_resp.on_hover_text(name_tip);
+                    if has_subs && name_resp.clicked() {
+                        if is_expanded {
+                            *expanded_app = None;
+                        } else {
+                            *expanded_app = Some((*exe).clone());
+                        }
+                    }
 
                     // Inline clickable category badge
                     let popup_id = ui.make_persistent_id(("cat_pop_day", exe));
@@ -2181,16 +2732,22 @@ fn render_day_apps_list(
 
                 if is_expanded && has_subs {
                     ui.add_space(8.0);
+                    let sub_max_w = (avail - 110.0).max(100.0);
                     let mut subs: Vec<(&String, &u64)> = app.sub_activities.iter().collect();
                     subs.sort_by(|a, b| b.1.cmp(a.1));
                     for (sub_name, &sub_secs) in subs.into_iter().take(8) {
+                        let sub_disp = localize_sub_name(sub_name, lang);
                         ui.horizontal(|ui| {
                             ui.add_space(22.0);
-                            ui.label(
-                                RichText::new(localize_sub_name(sub_name, lang))
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
+                            truncated_label(
+                                ui,
+                                &sub_disp,
+                                FontId::new(11.5, FontFamily::Proportional),
+                                TEXT_SECONDARY,
+                                sub_max_w,
+                                Sense::hover(),
+                            )
+                            .on_hover_text(&sub_disp);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format_duration_precise(sub_secs, lang))
@@ -2201,16 +2758,7 @@ fn render_day_apps_list(
                         });
                     }
                 }
-            })
-            .response;
-
-        if has_subs && row_resp.interact(Sense::click()).clicked() {
-            if is_expanded {
-                *expanded_app = None;
-            } else {
-                *expanded_app = Some((*exe).clone());
-            }
-        }
+            });
     }
 }
 
@@ -2224,7 +2772,7 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
     let max_secs = data
         .days
         .values()
-        .map(|d| d.total_seconds)
+        .map(|d| d.visible_total_seconds(&data.settings.ignored_apps))
         .max()
         .unwrap_or(3600)
         .max(1800);
@@ -2273,7 +2821,11 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
             }
 
             let key = date.format("%Y-%m-%d").to_string();
-            let secs = data.days.get(&key).map(|x| x.total_seconds).unwrap_or(0);
+            let secs = data
+                .days
+                .get(&key)
+                .map(|x| x.visible_total_seconds(&data.settings.ignored_apps))
+                .unwrap_or(0);
             let frac = (secs as f32 / max_secs as f32).clamp(0.0, 1.0);
 
             let col = if secs < 60 {

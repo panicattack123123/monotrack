@@ -85,6 +85,28 @@ impl Default for DayStats {
     }
 }
 
+impl DayStats {
+    /// Total recorded seconds excluding any currently ignored apps so KPIs & percentages stay consistent.
+    pub fn visible_total_seconds(&self, ignored: &BTreeSet<String>) -> u64 {
+        if self.apps.is_empty() {
+            return self.total_seconds;
+        }
+        self.apps
+            .iter()
+            .filter(|(exe, _)| !ignored.contains(*exe))
+            .map(|(_, app)| app.seconds)
+            .sum()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_afk_timeout() -> u64 {
+    300
+}
+
 fn default_ignored_apps() -> BTreeSet<String> {
     [
         "searchhost.exe",
@@ -101,7 +123,9 @@ fn default_ignored_apps() -> BTreeSet<String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackerSettings {
+    #[serde(default = "default_afk_timeout")]
     pub afk_timeout_secs: u64,
+    #[serde(default = "default_true")]
     pub media_afk_bypass: bool,
     #[serde(default)]
     pub category_overrides: BTreeMap<String, Category>,
@@ -112,6 +136,10 @@ pub struct TrackerSettings {
     pub daily_goal_mins: u32,
     #[serde(default)]
     pub lang: Lang,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_tag: String,
 }
 
 impl Default for TrackerSettings {
@@ -123,6 +151,8 @@ impl Default for TrackerSettings {
             ignored_apps: default_ignored_apps(),
             daily_goal_mins: 0,
             lang: Lang::default(),
+            check_updates: true,
+            skipped_update_tag: String::new(),
         }
     }
 }
@@ -131,6 +161,8 @@ impl Default for TrackerSettings {
 pub struct TrackerData {
     pub days: BTreeMap<String, DayStats>,
     pub settings: TrackerSettings,
+    #[serde(skip)]
+    pub load_failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,18 +224,29 @@ impl TrackerData {
 
     pub fn load() -> Self {
         let path = Self::data_file();
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<TrackerData>(&content) {
-                return parsed;
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                let clean = content.trim_start_matches('\u{feff}');
+                if let Ok(parsed) = serde_json::from_str::<TrackerData>(clean) {
+                    return parsed;
+                }
             }
+            // Do not overwrite an existing unreadable/locked data file
+            return Self {
+                load_failed: true,
+                ..Self::default()
+            };
         }
         Self::default()
     }
 
     pub fn save(&self) -> Result<(), String> {
         let dir = Self::data_dir();
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let final_path = Self::data_file();
+        if self.load_failed && final_path.exists() {
+            return Err("Existing data.json could not be loaded; refusing to overwrite".to_string());
+        }
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let tmp_path = dir.join("data.json.tmp");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
@@ -221,14 +264,18 @@ impl TrackerData {
         let mut out = String::from("date,exe,app_name,category,seconds,minutes\n");
         for (date, day) in &self.days {
             for (exe, entry) in &day.apps {
-                let cat = classify_app(exe, &self.settings.category_overrides).label(self.settings.lang);
-                let safe_name = entry.display_name.replace(',', " ");
+                if self.settings.ignored_apps.contains(exe) {
+                    continue;
+                }
+                let cat = classify_app(exe, &self.settings.category_overrides)
+                    .label(self.settings.lang);
+                let disp = localize_app_name(exe, &entry.display_name, self.settings.lang);
                 out.push_str(&format!(
                     "{},{},{},{},{},{:.1}\n",
-                    date,
-                    exe,
-                    safe_name,
-                    cat,
+                    csv_escape(date),
+                    csv_escape(exe),
+                    csv_escape(&disp),
+                    csv_escape(cat),
                     entry.seconds,
                     entry.seconds as f64 / 60.0
                 ));
@@ -245,7 +292,7 @@ impl TrackerData {
     pub fn today_total_seconds(&self) -> u64 {
         self.days
             .get(&Self::today_key())
-            .map(|d| d.total_seconds)
+            .map(|d| d.visible_total_seconds(&self.settings.ignored_apps))
             .unwrap_or(0)
     }
 
@@ -312,7 +359,7 @@ impl TrackerData {
         let today_secs = self
             .days
             .get(&today.format("%Y-%m-%d").to_string())
-            .map(|x| x.total_seconds)
+            .map(|x| x.visible_total_seconds(&self.settings.ignored_apps))
             .unwrap_or(0);
         if today_secs < 60 {
             if let Some(prev) = today.pred_opt() {
@@ -321,7 +368,7 @@ impl TrackerData {
         }
 
         while let Some(day) = self.days.get(&d.format("%Y-%m-%d").to_string()) {
-            if day.total_seconds >= 60 {
+            if day.visible_total_seconds(&self.settings.ignored_apps) >= 60 {
                 streak += 1;
                 if let Some(prev) = d.pred_opt() {
                     d = prev;
@@ -341,7 +388,11 @@ impl TrackerData {
         for i in (0..n).rev() {
             if let Some(d) = today.checked_sub_days(Days::new(i as u64)) {
                 let key = d.format("%Y-%m-%d").to_string();
-                let secs = self.days.get(&key).map(|x| x.total_seconds).unwrap_or(0);
+                let secs = self
+                    .days
+                    .get(&key)
+                    .map(|x| x.visible_total_seconds(&self.settings.ignored_apps))
+                    .unwrap_or(0);
                 res.push((d, key, secs));
             }
         }
@@ -606,10 +657,19 @@ pub fn extract_browser_site(title: &str) -> Option<String> {
         .next()
         .map(|s| s.trim())
         .unwrap_or("");
-    if seg.len() >= 2 && seg.len() <= 28 {
+    let char_len = seg.chars().count();
+    if (2..=28).contains(&char_len) {
         Some(seg.to_string())
     } else {
         Some("Другое".to_string())
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
     }
 }
 

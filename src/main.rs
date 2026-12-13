@@ -5,6 +5,7 @@ mod model;
 mod tracker;
 mod tray;
 mod ui;
+mod updater;
 mod win_api;
 
 use eframe::egui;
@@ -38,10 +39,10 @@ fn main() -> eframe::Result<()> {
             .with_title("monotrack")
             .with_icon(app_icon)
             .with_inner_size([900.0, 640.0])
-            .with_min_inner_size([700.0, 500.0])
+            .with_min_inner_size([780.0, 520.0])
             .with_decorations(false)
             .with_transparent(false)
-            .with_visible(!start_minimized),
+            .with_visible(false),
         ..Default::default()
     };
 

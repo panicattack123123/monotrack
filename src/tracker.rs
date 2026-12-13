@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::model::{
     classify_app, extract_browser_site, friendly_app_name, is_browser, is_media_app, LiveSnapshot,
@@ -40,6 +40,8 @@ pub fn spawn_tracker(state: Arc<SharedState>) {
     thread::spawn(move || {
         let mut audio = AudioChecker::new();
         let mut last_save = Instant::now();
+        let mut last_tick_wall = SystemTime::now();
+        let mut last_tick_mono = Instant::now();
         let mut current_session_secs: u64 = 0;
 
         while !state.stop.load(Ordering::Relaxed) {
@@ -47,6 +49,21 @@ pub fn spawn_tracker(state: Arc<SharedState>) {
 
             if state.stop.load(Ordering::Relaxed) {
                 break;
+            }
+
+            // Detect PC sleep / hibernate via wall-clock or monotonic time jump and reset session
+            let now_wall = SystemTime::now();
+            let now_mono = Instant::now();
+            let wall_jump = match now_wall.duration_since(last_tick_wall) {
+                Ok(d) => d >= Duration::from_secs(15),
+                Err(e) => e.duration() >= Duration::from_secs(15),
+            };
+            let mono_jump = now_mono.duration_since(last_tick_mono) >= Duration::from_secs(15);
+            last_tick_wall = now_wall;
+            last_tick_mono = now_mono;
+            if wall_jump || mono_jump {
+                current_session_secs = 0;
+                audio.refresh_device();
             }
 
             if state.paused.load(Ordering::Relaxed) {

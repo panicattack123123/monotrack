@@ -47,7 +47,12 @@ Part of a minimalist monochrome Windows utility suite:
 - **[monobar](https://github.com/panicattack123123/monobar)** — Quick-bar for clipboard history, inline calculator, notes, and timers
 - **[monomix](https://github.com/panicattack123123/monomix)** — Per-app audio mixer, `Alt+Wheel` volume control, native OSD, and voice ducking
 - **[monotrack](https://github.com/panicattack123123/monotrack)** — Screen-time & activity tracker with smart media AFK bypass
+- **[monoled](https://github.com/panicattack123123/monoled)** — Bluetooth LE LED strip controller with Ambilight & WASAPI Music Sync
 
 ## License
 
 [MIT](LICENSE)
+
+---
+
+<sub>Made with love & Antigravity.</sub>

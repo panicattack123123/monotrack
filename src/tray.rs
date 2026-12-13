@@ -6,7 +6,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::i18n::Lang;
-use crate::win_api::{hide_hwnd, show_hwnd};
+use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, wake_hidden_hwnd};
 
 pub enum TrayAction {
     TogglePause,
@@ -27,6 +27,7 @@ impl AppTray {
     pub fn new(
         ctx: egui::Context,
         visible_flag: Arc<AtomicBool>,
+        show_requested: Arc<AtomicBool>,
         hwnd: isize,
         lang: Lang,
     ) -> Result<Self, String> {
@@ -66,9 +67,10 @@ impl AppTray {
 
         let (tx, rx) = mpsc::channel::<TrayAction>();
 
-        // Left-click tray icon: toggle visibility directly via Win32 ShowWindow!
+        // Left-click tray icon: hide if open & focused, otherwise request clean 1-frame reveal
         let ctx_icon = ctx.clone();
         let vis_icon = visible_flag.clone();
+        let req_icon = show_requested.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -76,36 +78,50 @@ impl AppTray {
                 ..
             } = event
             {
-                let was_visible = vis_icon.load(Ordering::Relaxed);
-                if was_visible {
+                let fg = get_foreground_hwnd();
+                let open_and_focused = is_window_visible(hwnd) && fg == hwnd;
+                if open_and_focused {
                     vis_icon.store(false, Ordering::Relaxed);
                     hide_hwnd(hwnd);
                 } else {
+                    req_icon.store(true, Ordering::Relaxed);
                     vis_icon.store(true, Ordering::Relaxed);
-                    show_hwnd(hwnd);
+                    wake_hidden_hwnd(hwnd);
                     ctx_icon.request_repaint();
                 }
             }
         }));
 
-        let ctx_menu = ctx.clone();
+        let ctx_menu = ctx;
         let vis_menu = visible_flag;
+        let req_menu = show_requested;
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == id_open {
+                req_menu.store(true, Ordering::Relaxed);
                 vis_menu.store(true, Ordering::Relaxed);
-                show_hwnd(hwnd);
+                wake_hidden_hwnd(hwnd);
                 ctx_menu.request_repaint();
             } else if event.id == id_pause {
                 let _ = tx.send(TrayAction::TogglePause);
-                ctx_menu.request_repaint();
+                if vis_menu.load(Ordering::Relaxed) {
+                    ctx_menu.request_repaint();
+                } else {
+                    wake_hidden_hwnd(hwnd);
+                }
             } else if event.id == id_folder {
                 let _ = tx.send(TrayAction::OpenDataFolder);
-                ctx_menu.request_repaint();
+                if vis_menu.load(Ordering::Relaxed) {
+                    ctx_menu.request_repaint();
+                } else {
+                    wake_hidden_hwnd(hwnd);
+                }
             } else if event.id == id_quit {
-                // Ensure window wakes up so Quit processes immediately
-                show_hwnd(hwnd);
                 let _ = tx.send(TrayAction::Quit);
-                ctx_menu.request_repaint();
+                if vis_menu.load(Ordering::Relaxed) {
+                    ctx_menu.request_repaint();
+                } else {
+                    wake_hidden_hwnd(hwnd);
+                }
             }
         }));
 
