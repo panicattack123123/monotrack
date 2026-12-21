@@ -91,6 +91,7 @@ pub struct MonotrackApp {
     autostart_cached: bool,
     status_toast: Option<(String, Instant)>,
     last_tooltip_update: Instant,
+    last_hide_tray_check: Instant,
     force_quit: bool,
 }
 
@@ -130,14 +131,18 @@ impl MonotrackApp {
             .lock()
             .map(|d| d.settings.lang)
             .unwrap_or_default();
-        let tray = AppTray::new(
-            cc.egui_ctx.clone(),
-            visible.clone(),
-            show_requested.clone(),
-            hwnd,
-            init_lang,
-        )
-        .ok();
+        let tray = if crate::win_api::should_hide_tray() {
+            None
+        } else {
+            AppTray::new(
+                cc.egui_ctx.clone(),
+                visible.clone(),
+                show_requested.clone(),
+                hwnd,
+                init_lang,
+            )
+            .ok()
+        };
 
         let updater = {
             let st_en = state.clone();
@@ -221,6 +226,7 @@ impl MonotrackApp {
             autostart_cached,
             status_toast: None,
             last_tooltip_update: Instant::now() - Duration::from_secs(20),
+            last_hide_tray_check: Instant::now() - Duration::from_secs(5),
             force_quit: false,
         }
     }
@@ -261,6 +267,30 @@ impl MonotrackApp {
     }
 
     fn handle_tray_and_signals(&mut self, ctx: &egui::Context) {
+        if self.last_hide_tray_check.elapsed() >= Duration::from_millis(1500) {
+            self.last_hide_tray_check = Instant::now();
+            if crate::win_api::should_hide_tray() {
+                if self.tray.is_some() {
+                    self.tray = None;
+                }
+            } else if self.tray.is_none() {
+                let cur_lang = self
+                    .state
+                    .data
+                    .lock()
+                    .map(|d| d.settings.lang)
+                    .unwrap_or_default();
+                self.tray = AppTray::new(
+                    ctx.clone(),
+                    self.visible.clone(),
+                    self.show_requested.clone(),
+                    self.hwnd,
+                    cur_lang,
+                )
+                .ok();
+            }
+        }
+
         let actions = if let Some(ref tray) = self.tray {
             tray.poll_actions()
         } else {

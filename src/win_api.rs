@@ -9,7 +9,7 @@ use windows::Win32::System::Com::{
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -30,6 +30,22 @@ pub struct ForegroundInfo {
 
 const MUTEX_NAME: &str = "Local\\MonotrackSingleInstanceMutex";
 const SHOW_EVENT_NAME: &str = "Local\\MonotrackShowWindowEvent";
+
+pub fn should_hide_tray() -> bool {
+    if std::env::args().any(|a| a == "--no-tray") {
+        return true;
+    }
+    unsafe {
+        let name = mono_core::win::to_wide("Local\\monohub_hide_child_trays");
+        let h = OpenMutexW(0x0010_0000, 0, name.as_ptr());
+        if !h.is_null() {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub struct SingleInstanceGuard(mono_core::win::SingleInstanceGuard);
 
