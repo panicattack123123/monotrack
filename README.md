@@ -1,6 +1,11 @@
 # monotrack
 
-Minimalist monochrome screen-time & activity tracker for Windows — smart media AFK bypass, hourly timeline, categories, and CSV export.
+Minimalist monochrome screen-time & activity tracker for Windows 11 — smart media AFK bypass, hourly timeline, categories, CSV export, and built-in 1-click SHA-256 auto-updates.
+
+[![Download](https://img.shields.io/badge/Download-Latest_.exe-FAFAFA?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monotrack/releases/latest)
+[![monohub](https://img.shields.io/badge/Install_via-monohub-18181B?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monohub/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows_11-18181B?style=flat-square&labelColor=09090B)](https://panicattack123123.github.io/mono/)
+[![License](https://img.shields.io/badge/License-MIT-18181B?style=flat-square&labelColor=09090B)](LICENSE)
 
 ![monotrack screenshot](assets/screenshot.png)
 

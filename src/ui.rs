@@ -535,6 +535,26 @@ impl eframe::App for MonotrackApp {
             }
         });
 
+        let mut restart_for_update = false;
+        let is_ru = self
+            .state
+            .data
+            .lock()
+            .map(|d| d.settings.lang == Lang::Ru)
+            .unwrap_or(false);
+        mono_core::widgets::update_modal_overlay(ctx, &self.updater, "monotrack", is_ru, || {
+            restart_for_update = true;
+        });
+        if restart_for_update {
+            self.force_quit = true;
+            self.state.stop.store(true, Ordering::Relaxed);
+            if let Ok(mut d) = self.state.data.lock() {
+                d.save();
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
         // Gate all repaints strictly on visible / startup / pending reveal
         if self.force_quit {
             // Exiting
@@ -682,25 +702,14 @@ impl MonotrackApp {
                 self.state.paused.store(!paused, Ordering::Relaxed);
             }
 
-            // Quiet Option B update badge (zero popups)
-            if let Some(info) = upd_badge {
-                let upd_btn = egui::Button::new(
-                    RichText::new(format!("↑ {}", info.latest_tag))
-                        .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_PRIMARY),
-                )
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                .rounding(Rounding::same(6.0))
-                .min_size(Vec2::new(0.0, 24.0));
-                let resp = ui.add(upd_btn).on_hover_text(lang.pick(
-                    "Доступно обновление на GitHub Releases — открыть",
-                    "New release available on GitHub — click to open",
-                ));
-                if resp.clicked() {
-                    open_url(&info.release_url);
-                }
-            }
+            // Interactive in-app updater badge
+            let _ = upd_badge;
+            mono_core::widgets::update_badge_interactive(
+                ui,
+                &self.updater,
+                lang == Lang::Ru,
+                24.0,
+            );
 
             ui.add_space(6.0);
 
@@ -2072,10 +2081,10 @@ impl MonotrackApp {
                                 if info.is_newer {
                                     if primary_pill_btn(
                                         ui,
-                                        lang.pick("Открыть релиз", "Open release"),
+                                        lang.pick("Обновить", "Update"),
                                         true,
                                     ) {
-                                        open_url(&info.release_url);
+                                        self.updater.open_modal();
                                     }
                                     let skipped = info.latest_tag == skipped_tag;
                                     if !skipped

@@ -15,6 +15,8 @@ use ui::MonotrackApp;
 use win_api::SingleInstanceGuard;
 
 fn main() -> eframe::Result<()> {
+    mono_core::updater::cleanup_old_update_files();
+
     // Prevent duplicate instances; if already running, signals the running instance to reveal its window!
     let guard = match SingleInstanceGuard::acquire() {
         Some(g) => g,
