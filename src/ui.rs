@@ -4,10 +4,9 @@ use eframe::egui::{
     RichText, Rounding, Sense, Stroke, Vec2, ViewportCommand,
 };
 use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
-    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    active_tokens, font_mono_medium, handle_frameless_resize, ThemeSync,
 };
-use mono_core::updater::{open_url, UpdaterHandle};
+use mono_core::updater::UpdaterHandle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,9 +21,9 @@ use crate::model::{
 use crate::tracker::SharedState;
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style, hide_hwnd, is_autostart_enabled, is_window_visible, park_hwnd_offscreen,
-    position_hwnd_on_cursor_monitor, set_autostart, show_hwnd_on_cursor_monitor,
-    spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
+    apply_dwm_style_for_theme, hide_hwnd, is_autostart_enabled, is_window_visible,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -68,8 +67,11 @@ impl AppsPeriod {
 pub struct MonotrackApp {
     state: Arc<SharedState>,
     _instance_guard: Arc<SingleInstanceGuard>,
+    _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    shutdown_requested: Arc<AtomicBool>,
     tray: Option<AppTray>,
     updater: UpdaterHandle,
+    theme: ThemeSync,
     hwnd: isize,
     tab: Tab,
     visible: Arc<AtomicBool>,
@@ -102,11 +104,7 @@ impl MonotrackApp {
         instance_guard: SingleInstanceGuard,
         start_minimized: bool,
     ) -> Self {
-        configure_fonts_and_style(
-            &cc.egui_ctx,
-            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        );
+        let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
         let hwnd = cc
             .window_handle()
@@ -121,7 +119,7 @@ impl MonotrackApp {
             park_hwnd_offscreen(hwnd);
         } else {
             position_hwnd_on_cursor_monitor(hwnd);
-            apply_dwm_style(hwnd);
+            apply_dwm_style_for_theme(hwnd, theme.tokens.is_dark, theme.tokens.border_colorref());
         }
 
         let visible = Arc::new(AtomicBool::new(!start_minimized));
@@ -202,11 +200,25 @@ impl MonotrackApp {
             },
         );
 
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
+            let flag = shutdown_requested.clone();
+            let ctx_s = cc.egui_ctx.clone();
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_s.request_repaint();
+            }
+        });
+
         Self {
             state,
             _instance_guard: guard,
+            _shutdown_listener,
+            shutdown_requested,
             tray,
             updater,
+            theme,
             hwnd,
             tab: Tab::Today,
             visible,
@@ -243,9 +255,18 @@ impl MonotrackApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        self.theme.sync_now(ctx, self.hwnd);
+    }
+
+    fn poll_theme(&mut self, ctx: &egui::Context) {
+        self.theme.poll(ctx, self.hwnd);
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.visible.store(show, Ordering::Relaxed);
         if show {
+            self.sync_theme(ctx);
             if !self.was_visible || !is_window_visible(self.hwnd) {
                 self.was_visible = true;
                 self.pending_reveal = true;
@@ -253,7 +274,7 @@ impl MonotrackApp {
                 ctx.request_repaint();
             } else {
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
                 self.dwm_applied = true;
                 self.repaint_burst = 2;
                 ctx.request_repaint();
@@ -345,7 +366,7 @@ impl MonotrackApp {
                     })
                     .unwrap_or_else(|_| "—".into());
                 let tip = format!(
-                    "monotrack · {}: {} · {}",
+                    "mono.track · {}: {} · {}",
                     lang.pick("Сегодня", "Today"),
                     format_duration(today_secs, lang),
                     live_lbl
@@ -360,7 +381,9 @@ impl MonotrackApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.set_visible(ctx, false);
+            if !self.updater.snapshot().modal_open {
+                self.set_visible(ctx, false);
+            }
             return;
         }
         ctx.input(|i| {
@@ -381,11 +404,19 @@ impl MonotrackApp {
 
 impl eframe::App for MonotrackApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        clear_color()
+        self.theme.tokens.clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray_and_signals(ctx);
+        if self.shutdown_requested.swap(false, Ordering::SeqCst) {
+            self.force_quit = true;
+            self.state.stop.store(true, Ordering::Relaxed);
+            self.state.save_now();
+            self.tray = None;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         if self.force_quit {
             return;
         }
@@ -409,12 +440,14 @@ impl eframe::App for MonotrackApp {
                     self.dwm_applied = false;
                 } else {
                     self.was_visible = true;
+                    self.sync_theme(ctx);
                     show_hwnd_on_cursor_monitor(self.hwnd, false);
-                    apply_dwm_style(self.hwnd);
+                    apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
                     self.dwm_applied = true;
                     self.repaint_burst = 2;
                 }
             } else if is_vis && !self.was_visible {
+                self.sync_theme(ctx);
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.dwm_applied = false;
@@ -425,8 +458,9 @@ impl eframe::App for MonotrackApp {
                 hide_hwnd(self.hwnd);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
+                self.sync_theme(ctx);
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
                 self.dwm_applied = true;
                 self.repaint_burst = 3;
             }
@@ -452,14 +486,14 @@ impl eframe::App for MonotrackApp {
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
             show_hwnd_on_cursor_monitor(self.hwnd, false);
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
             self.dwm_applied = true;
             self.was_visible = true;
             self.repaint_burst = 2;
         }
 
         if is_vis && !self.pending_reveal && !self.dwm_applied {
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
             self.dwm_applied = true;
         }
 
@@ -475,6 +509,11 @@ impl eframe::App for MonotrackApp {
             return;
         }
 
+        if is_vis {
+            self.poll_theme(ctx);
+        }
+        let th = self.theme.tokens;
+
         if let Some((_, t)) = &self.status_toast {
             if t.elapsed() > Duration::from_secs(3) {
                 self.status_toast = None;
@@ -489,8 +528,8 @@ impl eframe::App for MonotrackApp {
             .unwrap_or_default();
 
         let outer = Frame::none()
-            .fill(BG_CANVAS)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .fill(th.bg)
+            .stroke(Stroke::new(1.0_f32, th.border))
             .inner_margin(Margin::same(0.0));
 
         egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
@@ -498,7 +537,7 @@ impl eframe::App for MonotrackApp {
 
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, BORDER_SUBTLE);
+            ui.painter().rect_filled(rect, 0.0, th.border);
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
@@ -515,23 +554,7 @@ impl eframe::App for MonotrackApp {
                 });
 
             if let Some((ref msg, _)) = self.status_toast {
-                let area = egui::Area::new(egui::Id::new("toast"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -14.0));
-                area.show(ctx, |ui| {
-                    Frame::none()
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(msg).size(12.0).color(TEXT_PRIMARY),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        });
-                });
+                mono_core::widgets::toast_overlay(ctx, "monotrack_toast", msg);
             }
         });
 
@@ -542,15 +565,13 @@ impl eframe::App for MonotrackApp {
             .lock()
             .map(|d| d.settings.lang == Lang::Ru)
             .unwrap_or(false);
-        mono_core::widgets::update_modal_overlay(ctx, &self.updater, "monotrack", is_ru, || {
+        mono_core::widgets::update_modal_overlay(ctx, &self.updater, "mono.track", is_ru, || {
             restart_for_update = true;
         });
         if restart_for_update {
             self.force_quit = true;
             self.state.stop.store(true, Ordering::Relaxed);
-            if let Ok(mut d) = self.state.data.lock() {
-                d.save();
-            }
+            self.state.save_now();
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -570,19 +591,27 @@ impl eframe::App for MonotrackApp {
             && self.visible.load(Ordering::Relaxed)
             && is_window_visible(self.hwnd)
         {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            let delay_ms = if self.status_toast.is_some() {
+                400
+            } else if matches!(self.tab, Tab::Today | Tab::Apps) {
+                1000
+            } else {
+                2000
+            };
+            ctx.request_repaint_after(Duration::from_millis(delay_ms));
         }
     }
 }
 
 impl MonotrackApp {
     fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, live: &LiveSnapshot) {
+        let th = self.theme.tokens;
         let header_height = 46.0;
         let header_w = ui.available_width();
         let (header_rect, _) =
             ui.allocate_exact_size(Vec2::new(header_w, header_height), Sense::hover());
 
-        ui.painter().rect_filled(header_rect, 0.0, BG_CANVAS);
+        ui.painter().rect_filled(header_rect, 0.0, th.bg);
 
         let (lang, skipped_tag) = self
             .state
@@ -609,10 +638,9 @@ impl MonotrackApp {
         let brand_resp = child_ui
             .add(
                 egui::Label::new(
-                    RichText::new("monotrack")
-                        .font(FontId::new(14.0, FontFamily::Monospace))
-                        .color(TEXT_PRIMARY)
-                        .strong(),
+                    RichText::new("mono.track")
+                        .font(font_mono_medium(14.0))
+                        .color(th.text),
                 )
                 .sense(Sense::drag()),
             );
@@ -626,18 +654,18 @@ impl MonotrackApp {
         let app_disp = localize_app_name(&live.current_exe, &live.current_app_display, lang);
         let (dot_color, status_text) = match live.status {
             LiveStatus::Active => (
-                TEXT_PRIMARY,
+                th.ok,
                 match &live.current_sub {
                     Some(sub) => format!("{} · {}", app_disp, localize_sub_name(sub, lang)),
                     None => app_disp,
                 },
             ),
             LiveStatus::WatchingMedia => (
-                TEXT_SECONDARY,
+                th.warn,
                 format!("{} · {}", lang.pick("медиа", "media"), app_disp),
             ),
-            LiveStatus::Afk => (TEXT_MUTED, "afk".to_string()),
-            LiveStatus::Paused => (TEXT_MUTED, lang.pick("пауза", "paused").to_string()),
+            LiveStatus::Afk => (th.muted, "afk".to_string()),
+            LiveStatus::Paused => (th.muted, lang.pick("пауза", "paused").to_string()),
         };
 
         let right_reserve = match lang {
@@ -645,12 +673,12 @@ impl MonotrackApp {
             Lang::En => 344.0,
         } + if upd_badge.is_some() { 76.0 } else { 0.0 };
         let max_pill_text_w =
-            (header_w - 28.0 - 88.0 - 30.0 - 16.0 - right_reserve).clamp(48.0, 185.0);
+            (header_w - 28.0 - 94.0 - 30.0 - 16.0 - right_reserve).clamp(48.0, 185.0);
 
         let pill_resp = Frame::none()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(Rounding::same(10.0))
+            .fill(th.surface)
+            .stroke(Stroke::new(1.0_f32, th.border))
+            .rounding(Rounding::same(th.radius_control))
             .inner_margin(Margin::symmetric(8.0, 3.0))
             .show(&mut child_ui, |ui| {
                 ui.horizontal(|ui| {
@@ -662,7 +690,7 @@ impl MonotrackApp {
                         ui,
                         &status_text,
                         FontId::new(11.5, FontFamily::Proportional),
-                        TEXT_SECONDARY,
+                        th.muted,
                         max_pill_text_w,
                         Sense::drag(),
                     )
@@ -723,21 +751,17 @@ impl MonotrackApp {
                     (Tab::Apps, lang.pick("Приложения", "Apps")),
                     (Tab::Today, lang.pick("Сегодня", "Today")),
                 ];
-                for (t, label) in tabs {
-                    let active = self.tab == t;
-                    let fill = if active {
-                        Color32::from_rgb(245, 245, 248)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let text_col = if active { BG_CANVAS } else { TEXT_SECONDARY };
+                for (tab, label) in tabs {
+                    let active = self.tab == tab;
+                    let fill = if active { th.accent } else { Color32::TRANSPARENT };
+                    let text_col = if active { th.accent_fg } else { th.muted };
                     let btn = egui::Button::new(RichText::new(label).size(11.5).color(text_col))
                         .fill(fill)
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(7.0))
+                        .rounding(Rounding::same(th.radius_control))
                         .min_size(Vec2::new(0.0, 25.0));
                     if ui.add(btn).clicked() {
-                        self.tab = t;
+                        self.tab = tab;
                     }
                 }
             });
@@ -755,6 +779,7 @@ impl MonotrackApp {
     }
 
     fn render_today_tab(&mut self, ui: &mut egui::Ui, live: &LiveSnapshot) {
+        let th = self.theme.tokens;
         let data_guard = match self.state.data.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
@@ -790,7 +815,7 @@ impl MonotrackApp {
             ui.label(
                 RichText::new(date_label)
                     .font(FontId::new(12.0, FontFamily::Monospace))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
             );
             if !is_today {
                 if small_pill_btn(ui, "›", false).clicked() {
@@ -817,7 +842,7 @@ impl MonotrackApp {
                     ui.label(
                         RichText::new(lbl)
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(if pct >= 100 { TEXT_PRIMARY } else { TEXT_MUTED }),
+                            .color(if pct >= 100 { th.text } else { th.muted }),
                     );
                 });
             }
@@ -943,14 +968,14 @@ impl MonotrackApp {
                 ui.label(
                     RichText::new(lang.pick("АКТИВНОСТЬ ПО ЧАСАМ", "HOURLY ACTIVITY"))
                         .size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(&view_key)
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                 });
             });
@@ -972,7 +997,7 @@ impl MonotrackApp {
                 ui.label(
                     RichText::new(lang.pick("КАТЕГОРИИ", "CATEGORIES"))
                         .size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.add_space(8.0);
@@ -990,7 +1015,7 @@ impl MonotrackApp {
                 ui.label(
                     RichText::new(lang.pick("ВРЕМЯ ПО ПРИЛОЖЕНИЯМ", "TIME BY APPLICATION"))
                         .size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1017,6 +1042,7 @@ impl MonotrackApp {
     }
 
     fn render_apps_tab(&mut self, ui: &mut egui::Ui, live: &LiveSnapshot) {
+        let th = self.theme.tokens;
         let data_guard = match self.state.data.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
@@ -1106,7 +1132,7 @@ impl MonotrackApp {
                         format_duration_precise(total_filtered, lang)
                     ))
                     .size(11.0)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1116,7 +1142,7 @@ impl MonotrackApp {
                             "click category to change",
                         ))
                         .size(11.0)
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                 });
             });
@@ -1129,7 +1155,7 @@ impl MonotrackApp {
                         "Nothing recorded for this period.",
                     ))
                     .size(12.5)
-                    .color(TEXT_MUTED),
+                    .color(th.muted),
                 );
                 return;
             }
@@ -1147,11 +1173,11 @@ impl MonotrackApp {
 
                 Frame::none()
                     .fill(if is_expanded {
-                        BG_SURFACE
+                        th.elevated
                     } else {
                         Color32::TRANSPARENT
                     })
-                    .rounding(Rounding::same(7.0))
+                    .rounding(Rounding::same(th.radius_control))
                     .inner_margin(Margin::symmetric(8.0, 7.0))
                     .show(ui, |ui| {
                         let row_w = ui.available_width();
@@ -1160,13 +1186,13 @@ impl MonotrackApp {
                             ui.label(
                                 RichText::new(format!("{:02}", idx + 1))
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             ui.add_space(4.0);
 
                             if is_live {
                                 let (d, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                                ui.painter().circle_filled(d.center(), 3.0, TEXT_PRIMARY);
+                                ui.painter().circle_filled(d.center(), 3.0, th.ok);
                             }
 
                             let arrow = if has_subs {
@@ -1179,7 +1205,7 @@ impl MonotrackApp {
                                 ui,
                                 &display_title,
                                 FontId::new(13.0, FontFamily::Proportional),
-                                TEXT_PRIMARY,
+                                th.text,
                                 max_name_w,
                                 if has_subs { Sense::click() } else { Sense::hover() },
                             );
@@ -1213,10 +1239,10 @@ impl MonotrackApp {
                                     egui::Button::new(
                                         RichText::new(app.category.label(lang))
                                             .size(10.0)
-                                            .color(TEXT_SECONDARY),
+                                            .color(th.muted),
                                     )
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .fill(th.elevated)
+                                    .stroke(Stroke::new(1.0_f32, th.border))
                                     .rounding(Rounding::same(4.0))
                                     .min_size(Vec2::new(0.0, 18.0)),
                                 )
@@ -1247,7 +1273,7 @@ impl MonotrackApp {
                                 let hide_btn = ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("×").size(12.0).color(TEXT_MUTED),
+                                            RichText::new("×").size(12.0).color(th.muted),
                                         )
                                         .fill(Color32::TRANSPARENT)
                                         .stroke(Stroke::NONE)
@@ -1264,7 +1290,7 @@ impl MonotrackApp {
                                 ui.label(
                                     RichText::new(format!("{:>3}%", pct))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(th.muted),
                                 );
                                 ui.add_space(6.0);
 
@@ -1287,7 +1313,7 @@ impl MonotrackApp {
                                 ui.label(
                                     RichText::new(time_lbl)
                                         .font(FontId::new(12.5, FontFamily::Monospace))
-                                        .color(TEXT_PRIMARY),
+                                        .color(th.text),
                                 )
                                 .on_hover_text(time_tip);
 
@@ -1304,15 +1330,15 @@ impl MonotrackApp {
                         let (bar_rect, _) =
                             ui.allocate_exact_size(Vec2::new(avail, 4.0), Sense::hover());
                         ui.painter()
-                            .rect_filled(bar_rect, Rounding::same(2.0), BAR_EMPTY);
+                            .rect_filled(bar_rect, Rounding::same(2.0), th.elevated);
                         let frac = (app.total_seconds as f32 / max_secs as f32).clamp(0.015, 1.0);
                         let fill_rect =
                             Rect::from_min_size(bar_rect.min, Vec2::new(avail * frac, 4.0));
-                        let [r, g, b] = app.category.shade();
+                        let [r, g, b] = app.category.shade(th.is_dark);
                         ui.painter().rect_filled(
                             fill_rect,
                             Rounding::same(2.0),
-                            Color32::from_rgb(r, g, b),
+                            Color32::from_rgba_unmultiplied(r, g, b, 255),
                         );
 
                         // Expandable sub-activities (browser sites)
@@ -1330,7 +1356,7 @@ impl MonotrackApp {
                                         ui,
                                         &sub_disp,
                                         FontId::new(11.5, FontFamily::Proportional),
-                                        TEXT_SECONDARY,
+                                        th.muted,
                                         sub_max_w,
                                         Sense::hover(),
                                     )
@@ -1339,7 +1365,7 @@ impl MonotrackApp {
                                         ui.label(
                                             RichText::new(format_duration_precise(sub_secs, lang))
                                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                                .color(TEXT_MUTED),
+                                                .color(th.muted),
                                         );
                                     });
                                 });
@@ -1389,6 +1415,7 @@ impl MonotrackApp {
     }
 
     fn render_week_tab(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme.tokens;
         let data_guard = match self.state.data.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
@@ -1454,7 +1481,7 @@ impl MonotrackApp {
                 ui.label(
                     RichText::new(lang.pick("ПОСЛЕДНИЕ 7 ДНЕЙ", "LAST 7 DAYS"))
                         .size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1464,7 +1491,7 @@ impl MonotrackApp {
                             "click a bar for details",
                         ))
                         .size(11.0)
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                 });
             });
@@ -1499,20 +1526,20 @@ impl MonotrackApp {
                 let track_rect =
                     Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(bar_w, chart_h));
                 ui.painter()
-                    .rect_filled(track_rect, Rounding::same(6.0), BAR_EMPTY);
+                    .rect_filled(track_rect, Rounding::same(6.0), th.elevated);
 
                 let val_rect = Rect::from_min_max(
                     egui::pos2(x, rect.top() + chart_h - fill_h),
                     egui::pos2(x + bar_w, rect.top() + chart_h),
                 );
                 let bar_col = if *secs == 0 {
-                    Color32::from_rgb(38, 38, 44)
+                    th.border
                 } else if is_sel {
-                    TEXT_PRIMARY
+                    th.accent
                 } else if resp.hovered() {
-                    Color32::from_rgb(200, 200, 210)
+                    lerp_color(th.elevated, th.accent, 0.78)
                 } else {
-                    Color32::from_rgb(130, 130, 142)
+                    lerp_color(th.elevated, th.accent, 0.52)
                 };
                 ui.painter()
                     .rect_filled(val_rect, Rounding::same(6.0), bar_col);
@@ -1523,7 +1550,7 @@ impl MonotrackApp {
                         egui::Align2::CENTER_BOTTOM,
                         format_duration(*secs, lang),
                         FontId::new(10.5, FontFamily::Monospace),
-                        if is_sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        if is_sel { th.text } else { th.muted },
                     );
                 }
 
@@ -1533,7 +1560,7 @@ impl MonotrackApp {
                     egui::Align2::CENTER_CENTER,
                     lbl,
                     FontId::new(11.0, FontFamily::Monospace),
-                    if is_sel { TEXT_PRIMARY } else { TEXT_MUTED },
+                    if is_sel { th.text } else { th.muted },
                 );
 
                 resp.on_hover_text(format!("{}\n{}", key, format_duration_precise(*secs, lang)));
@@ -1557,14 +1584,14 @@ impl MonotrackApp {
                 ui.label(
                     RichText::new(format!("{} {}", lang.pick("ДЕТАЛИ ЗА", "DETAILS FOR"), selected_key))
                         .size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format_duration_precise(selected_visible_total, lang))
                             .font(FontId::new(12.0, FontFamily::Monospace))
-                            .color(TEXT_PRIMARY),
+                            .color(th.text),
                     );
                 });
             });
@@ -1586,6 +1613,7 @@ impl MonotrackApp {
     }
 
     fn render_activity_tab(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme.tokens;
         let data_guard = match self.state.data.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
@@ -1655,20 +1683,20 @@ impl MonotrackApp {
                 ui.label(
                     RichText::new(lang.pick("ТЕПЛОВАЯ КАРТА АКТИВНОСТИ (16 НЕДЕЛЬ)", "ACTIVITY HEATMAP (16 WEEKS)"))
                         .size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(lang.pick("больше", "more")).size(10.5).color(TEXT_MUTED));
-                    for shade in [250u8, 180, 115, 65, 28] {
+                    ui.label(RichText::new(lang.pick("больше", "more")).size(10.5).color(th.muted));
+                    for frac in [1.0_f32, 0.75, 0.50, 0.25, 0.0] {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().rect_filled(
                             r,
                             Rounding::same(2.0),
-                            Color32::from_rgb(shade, shade, shade.saturating_add(4)),
+                            lerp_color(th.elevated, th.accent, frac),
                         );
                     }
-                    ui.label(RichText::new(lang.pick("меньше", "less")).size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(lang.pick("меньше", "less")).size(10.5).color(th.muted));
                 });
             });
             ui.add_space(12.0);
@@ -1685,7 +1713,7 @@ impl MonotrackApp {
                         "DAILY RHYTHM (WHEN YOU ARE USUALLY ACTIVE)",
                     ))
                     .size(11.0)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1699,7 +1727,7 @@ impl MonotrackApp {
                     ui.label(
                         RichText::new(peak_hour)
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     );
                 });
             });
@@ -1709,6 +1737,7 @@ impl MonotrackApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme.tokens;
         let mut lang = self.lang();
         let mut lang_changed_to: Option<Lang> = None;
         let mut changed = false;
@@ -1718,7 +1747,7 @@ impl MonotrackApp {
             ui.label(
                 RichText::new(lang.pick("ЯЗЫК ИНТЕРФЕЙСА", "INTERFACE LANGUAGE"))
                     .size(11.0)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(10.0);
@@ -1743,7 +1772,7 @@ impl MonotrackApp {
             ui.label(
                 RichText::new(lang.pick("ТРЕКИНГ И AFK", "TRACKING & AFK"))
                     .size(11.0)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(12.0);
@@ -1757,13 +1786,13 @@ impl MonotrackApp {
                             "AFK threshold (minutes idle):",
                         ))
                         .size(13.0)
-                        .color(TEXT_PRIMARY),
+                        .color(th.text),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{} {}", mins, lang.pick("мин", "min")))
                                 .font(FontId::new(12.5, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY),
+                                .color(th.text),
                         );
                         if ui
                             .add(egui::Slider::new(&mut mins, 1..=20).show_value(false))
@@ -1786,7 +1815,7 @@ impl MonotrackApp {
                             "Soft daily goal (0 = off):",
                         ))
                         .size(13.0)
-                        .color(TEXT_PRIMARY),
+                        .color(th.text),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let lbl = if goal_hrs == 0 {
@@ -1797,7 +1826,7 @@ impl MonotrackApp {
                         ui.label(
                             RichText::new(lbl)
                                 .font(FontId::new(12.5, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY),
+                                .color(th.text),
                         );
                         if ui
                             .add(egui::Slider::new(&mut goal_hrs, 0..=16).show_value(false))
@@ -1823,7 +1852,7 @@ impl MonotrackApp {
                                     "Media AFK bypass",
                                 ))
                                 .size(13.0)
-                                .color(TEXT_PRIMARY),
+                                .color(th.text),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -1832,7 +1861,7 @@ impl MonotrackApp {
                                         "Keep counting time when watching videos (MPC-BE, Jellyfin, YouTube) or while audio plays",
                                     ))
                                     .size(11.5)
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                                 )
                                 .wrap(),
                             );
@@ -1867,7 +1896,7 @@ impl MonotrackApp {
                     "HIDDEN / IGNORED PROCESSES",
                 ))
                 .size(11.0)
-                .color(TEXT_MUTED)
+                .color(th.muted)
                 .strong(),
             );
             ui.add_space(8.0);
@@ -1875,7 +1904,7 @@ impl MonotrackApp {
                 ui.label(
                     RichText::new(lang.pick("Список пуст", "List is empty"))
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
             } else {
                 ui.horizontal_wrapped(|ui| {
@@ -1918,7 +1947,7 @@ impl MonotrackApp {
             ui.label(
                 RichText::new(lang.pick("СИСТЕМА И ДАННЫЕ", "SYSTEM & DATA"))
                     .size(11.0)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(12.0);
@@ -1932,7 +1961,7 @@ impl MonotrackApp {
                         ui.label(
                             RichText::new(lang.pick("Автозагрузка с Windows", "Launch with Windows"))
                                 .size(13.0)
-                                .color(TEXT_PRIMARY),
+                                .color(th.text),
                         );
                         ui.add(
                             egui::Label::new(
@@ -1941,7 +1970,7 @@ impl MonotrackApp {
                                     "Start silently in system tray on login (--minimized)",
                                 ))
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                             )
                             .wrap(),
                         );
@@ -1971,15 +2000,14 @@ impl MonotrackApp {
 
             ui.add_space(10.0);
 
-            // Silent update check toggle + inline status row
-            let (mut check_upd, skipped_tag) = self
+            // Silent update check toggle + flat update row
+            let mut check_upd = self
                 .state
                 .data
                 .lock()
-                .map(|d| (d.settings.check_updates, d.settings.skipped_update_tag.clone()))
-                .unwrap_or((true, String::new()));
+                .map(|d| d.settings.check_updates)
+                .unwrap_or(true);
             let mut upd_setting_changed = false;
-            let mut skip_tag_to_save: Option<String> = None;
 
             ui.horizontal(|ui| {
                 let text_w = (ui.available_width() - 44.0).max(180.0);
@@ -1993,7 +2021,7 @@ impl MonotrackApp {
                                 "Silent update check",
                             ))
                             .size(13.0)
-                            .color(TEXT_PRIMARY),
+                            .color(th.text),
                         );
                         ui.add(
                             egui::Label::new(
@@ -2002,7 +2030,7 @@ impl MonotrackApp {
                                     "No popups — shows a subtle top-bar badge when a newer GitHub release is available",
                                 ))
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                             )
                             .wrap(),
                         );
@@ -2015,101 +2043,12 @@ impl MonotrackApp {
                 });
             });
 
-            let upd = self.updater.snapshot();
             ui.add_space(8.0);
-            Frame::none()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(10.0, 8.0))
-                .show(ui, |ui| {
-                    let row_w = ui.available_width();
-                    ui.horizontal(|ui| {
-                        let status_txt = if upd.checking {
-                            lang.pick("Проверка GitHub Releases…", "Checking GitHub Releases…")
-                                .to_string()
-                        } else if let Some(ref info) = upd.info {
-                            if info.is_newer {
-                                format!(
-                                    "{} {} ({} v{})",
-                                    lang.pick("Доступен релиз", "Release available"),
-                                    info.latest_tag,
-                                    lang.pick("текущая", "current"),
-                                    env!("CARGO_PKG_VERSION")
-                                )
-                            } else {
-                                format!(
-                                    "v{} · {}",
-                                    env!("CARGO_PKG_VERSION"),
-                                    lang.pick("актуальная версия", "up to date")
-                                )
-                            }
-                        } else if upd.last_error.is_some() {
-                            lang.pick(
-                                "Не удалось проверить обновления",
-                                "Could not reach GitHub",
-                            )
-                            .to_string()
-                        } else {
-                            format!("v{}", env!("CARGO_PKG_VERSION"))
-                        };
-                        let has_newer = upd.info.as_ref().is_some_and(|i| i.is_newer);
-                        let status_max_w = if has_newer {
-                            (row_w - 295.0).max(120.0)
-                        } else {
-                            (row_w - 110.0).max(160.0)
-                        };
-                        truncated_label(
-                            ui,
-                            &status_txt,
-                            FontId::new(11.5, FontFamily::Monospace),
-                            TEXT_SECONDARY,
-                            status_max_w,
-                            Sense::hover(),
-                        )
-                        .on_hover_text(&status_txt);
+            mono_core::widgets::update_settings_row(ui, &self.updater, lang == Lang::Ru);
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_btn(
-                                ui,
-                                lang.pick("Проверить", "Check now"),
-                                !upd.checking,
-                            ) {
-                                self.updater.check_now();
-                            }
-                            if let Some(ref info) = upd.info {
-                                if info.is_newer {
-                                    if primary_pill_btn(
-                                        ui,
-                                        lang.pick("Обновить", "Update"),
-                                        true,
-                                    ) {
-                                        self.updater.open_modal();
-                                    }
-                                    let skipped = info.latest_tag == skipped_tag;
-                                    if !skipped
-                                        && ghost_btn(
-                                            ui,
-                                            lang.pick("Скрыть", "Skip"),
-                                            true,
-                                        )
-                                    {
-                                        skip_tag_to_save = Some(info.latest_tag.clone());
-                                    }
-                                }
-                            }
-                        });
-                    });
-                });
-
-            if upd_setting_changed || skip_tag_to_save.is_some() {
+            if upd_setting_changed {
                 if let Ok(mut data) = self.state.data.lock() {
-                    if upd_setting_changed {
-                        data.settings.check_updates = check_upd;
-                    }
-                    if let Some(tag) = skip_tag_to_save {
-                        data.settings.skipped_update_tag = tag;
-                    }
+                    data.settings.check_updates = check_upd;
                 }
                 self.state.save_now();
             }
@@ -2153,7 +2092,7 @@ impl MonotrackApp {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "monotrack v{} · {}: {}",
+                        "mono.track v{} · {}: {}",
                         env!("CARGO_PKG_VERSION"),
                         lang.pick(
                             "Хоткеи: 1–5 вкладки · Esc свернуть в трей · База",
@@ -2162,7 +2101,7 @@ impl MonotrackApp {
                         TrackerData::data_file().display()
                     ))
                     .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
+                    .color(th.muted),
                 )
                 .wrap(),
             );
@@ -2170,47 +2109,33 @@ impl MonotrackApp {
     }
 }
 
+fn lerp_color(a: Color32, b: Color32, f: f32) -> Color32 {
+    let f = f.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * f)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        255,
+    )
+}
+
 fn header_icon_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(label)
             .font(FontId::new(12.5, FontFamily::Monospace))
-            .color(TEXT_SECONDARY),
+            .color(th.muted),
     )
     .fill(Color32::TRANSPARENT)
     .stroke(Stroke::NONE)
-    .rounding(Rounding::same(6.0))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(24.0, 24.0));
     ui.add(btn).on_hover_text(tooltip)
-}
-
-fn primary_pill_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .font(FontId::new(11.5, FontFamily::Proportional))
-            .color(if enabled { BG_CANVAS } else { TEXT_MUTED })
-            .strong(),
-    )
-    .fill(if enabled { TEXT_PRIMARY } else { BG_SURFACE })
-    .stroke(Stroke::new(
-        1.0_f32,
-        if enabled { TEXT_PRIMARY } else { BORDER_SUBTLE },
-    ))
-    .rounding(Rounding::same(7.0))
-    .min_size(Vec2::new(0.0, 25.0));
-    ui.add_enabled(enabled, btn).clicked()
-}
-
-fn ghost_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .font(FontId::new(11.5, FontFamily::Proportional))
-            .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
-    )
-    .fill(BG_CARD)
-    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-    .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(0.0, 25.0));
-    ui.add_enabled(enabled, btn).clicked()
 }
 
 /// Renders a single-line label that shrinks to its natural text width and cleanly ellipsizes at `max_width`.
@@ -2240,40 +2165,39 @@ fn truncated_label(
 }
 
 fn small_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let fill = if active {
-        Color32::from_rgb(245, 245, 248)
-    } else {
-        BG_SURFACE
-    };
-    let text_col = if active { BG_CANVAS } else { TEXT_SECONDARY };
+    let th = active_tokens(ui.ctx());
+    let fill = if active { th.accent } else { th.elevated };
+    let text_col = if active { th.accent_fg } else { th.muted };
     let btn = egui::Button::new(RichText::new(label).size(11.5).color(text_col))
         .fill(fill)
         .stroke(if active {
             Stroke::NONE
         } else {
-            Stroke::new(1.0_f32, BORDER_SUBTLE)
+            Stroke::new(1.0_f32, th.border)
         })
-        .rounding(Rounding::same(6.0))
+        .rounding(Rounding::same(th.radius_control))
         .min_size(Vec2::new(0.0, 24.0));
     ui.add(btn)
 }
 
 fn mono_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(7.0))
+    let th = active_tokens(ui.ctx());
+    let btn = egui::Button::new(RichText::new(label).size(12.0).color(th.text))
+        .fill(th.elevated)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_control))
         .min_size(Vec2::new(0.0, 30.0));
     ui.add(btn)
 }
 
 fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let th = active_tokens(ui.ctx());
     let outer_w = ui.available_width();
     let inner_w = (outer_w - 34.0).max(100.0);
     Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(10.0))
+        .fill(th.surface)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_card))
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
@@ -2285,12 +2209,13 @@ fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) {
+    let th = active_tokens(ui.ctx());
     let inner_w = (width - 30.0).max(80.0);
     let val_size = if value.chars().count() > 11 { 16.5 } else { 18.0 };
     Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(10.0))
+        .fill(th.surface)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_card))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
@@ -2301,7 +2226,7 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
                     ui,
                     title,
                     FontId::new(10.0, FontFamily::Proportional),
-                    TEXT_MUTED,
+                    th.muted,
                     inner_w,
                     Sense::hover(),
                 );
@@ -2310,7 +2235,7 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
                     ui,
                     value,
                     FontId::new(val_size, FontFamily::Monospace),
-                    TEXT_PRIMARY,
+                    th.text,
                     inner_w,
                     Sense::hover(),
                 );
@@ -2322,7 +2247,7 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
                     ui,
                     sub,
                     FontId::new(11.0, FontFamily::Proportional),
-                    TEXT_SECONDARY,
+                    th.muted,
                     inner_w,
                     Sense::hover(),
                 );
@@ -2334,6 +2259,7 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
 }
 
 fn render_sparkline(ui: &mut egui::Ui, vals: &[u64; 7], lang: Lang) {
+    let th = active_tokens(ui.ctx());
     let max_v = vals.iter().copied().max().unwrap_or(1).max(1);
     let w = 44.0;
     let h = 16.0;
@@ -2345,11 +2271,11 @@ fn render_sparkline(ui: &mut egui::Ui, vals: &[u64; 7], lang: Lang) {
         let frac = (v as f32 / max_v as f32).clamp(0.0, 1.0);
         let bh = if v > 0 { (frac * h).max(2.5) } else { 1.5 };
         let col = if v == 0 {
-            BAR_EMPTY
+            th.elevated
         } else if i == 6 {
-            TEXT_PRIMARY
+            th.text
         } else {
-            TEXT_MUTED
+            th.muted
         };
         let r = Rect::from_min_max(
             egui::pos2(x, rect.bottom() - bh),
@@ -2367,6 +2293,7 @@ fn render_hourly_chart(
     height: f32,
     lang: Lang,
 ) {
+    let th = active_tokens(ui.ctx());
     let avail_w = ui.available_width();
     let max_val = hours.iter().copied().max().unwrap_or(1).max(60);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height + 18.0), Sense::hover());
@@ -2385,7 +2312,7 @@ fn render_hourly_chart(
         );
 
         ui.painter()
-            .rect_filled(col_rect, Rounding::same(3.0), BAR_EMPTY);
+            .rect_filled(col_rect, Rounding::same(3.0), th.elevated);
 
         if secs > 0 {
             let frac = (secs as f32 / max_val as f32).clamp(0.0, 1.0);
@@ -2394,11 +2321,10 @@ fn render_hourly_chart(
                 egui::pos2(x, rect.top() + height - fill_h),
                 egui::pos2(x + bar_w, rect.top() + height),
             );
-            let shade = (115.0 + frac * 135.0) as u8;
             let col = if resp.hovered() {
-                TEXT_PRIMARY
+                th.accent
             } else {
-                Color32::from_rgb(shade, shade, shade.saturating_add(4))
+                lerp_color(th.muted, th.accent, frac)
             };
             ui.painter()
                 .rect_filled(val_rect, Rounding::same(3.0), col);
@@ -2410,7 +2336,7 @@ fn render_hourly_chart(
                 egui::Align2::CENTER_CENTER,
                 format!("{:02}", h),
                 FontId::new(10.0, FontFamily::Monospace),
-                TEXT_MUTED,
+                th.muted,
             );
         }
 
@@ -2452,10 +2378,11 @@ fn category_totals(
 }
 
 fn render_category_bar(ui: &mut egui::Ui, cats: &[(Category, u64)], total: u64, lang: Lang) {
+    let th = active_tokens(ui.ctx());
     let avail_w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 10.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, Rounding::same(5.0), BAR_EMPTY);
+        .rect_filled(rect, Rounding::same(5.0), th.elevated);
 
     let sum_cats: u64 = cats.iter().map(|(_, s)| *s).sum::<u64>().max(1);
     let mut x = rect.left();
@@ -2468,7 +2395,7 @@ fn render_category_bar(ui: &mut egui::Ui, cats: &[(Category, u64)], total: u64, 
             egui::pos2(x, rect.top()),
             Vec2::new((w - 1.5).max(1.0), 10.0),
         );
-        let [r, g, b] = cat.shade();
+        let [r, g, b] = cat.shade(th.is_dark);
         let rad = if idx == 0 {
             Rounding {
                 nw: 5.0,
@@ -2486,7 +2413,7 @@ fn render_category_bar(ui: &mut egui::Ui, cats: &[(Category, u64)], total: u64, 
         } else {
             Rounding::same(2.0)
         };
-        ui.painter().rect_filled(seg, rad, Color32::from_rgb(r, g, b));
+        ui.painter().rect_filled(seg, rad, Color32::from_rgba_unmultiplied(r, g, b, 255));
         x += w;
     }
 
@@ -2494,18 +2421,18 @@ fn render_category_bar(ui: &mut egui::Ui, cats: &[(Category, u64)], total: u64, 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
         for (cat, secs) in cats {
-            let [r, g, b] = cat.shade();
+            let [r, g, b] = cat.shade(th.is_dark);
             let pct = (*secs as f64 / total.max(1) as f64 * 100.0).round() as u32;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                 ui.painter()
-                    .circle_filled(dot.center(), 3.5, Color32::from_rgb(r, g, b));
-                ui.label(RichText::new(cat.label(lang)).size(11.5).color(TEXT_PRIMARY));
+                    .circle_filled(dot.center(), 3.5, Color32::from_rgba_unmultiplied(r, g, b, 255));
+                ui.label(RichText::new(cat.label(lang)).size(11.5).color(th.text));
                 ui.label(
                     RichText::new(format!("{} ({}%)", format_duration(*secs, lang), pct))
                         .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
             });
         }
@@ -2524,6 +2451,7 @@ fn render_day_apps_list(
     ignore_exe: &mut Option<String>,
     lang: Lang,
 ) {
+    let th = active_tokens(ui.ctx());
     let mut apps: Vec<(&String, &crate::model::AppEntry)> = day
         .apps
         .iter()
@@ -2538,7 +2466,7 @@ fn render_day_apps_list(
                 "No activity recorded for this day yet.",
             ))
             .size(12.5)
-            .color(TEXT_MUTED),
+            .color(th.muted),
         );
         return;
     }
@@ -2556,11 +2484,11 @@ fn render_day_apps_list(
 
         Frame::none()
             .fill(if is_expanded {
-                BG_SURFACE
+                th.elevated
             } else {
                 Color32::TRANSPARENT
             })
-            .rounding(Rounding::same(7.0))
+            .rounding(Rounding::same(th.radius_control))
             .inner_margin(Margin::symmetric(8.0, 6.0))
             .show(ui, |ui| {
                 let row_w = ui.available_width();
@@ -2569,13 +2497,13 @@ fn render_day_apps_list(
                     ui.label(
                         RichText::new(format!("{:02}", idx + 1))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                     ui.add_space(4.0);
 
                     if is_live {
                         let (d, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                        ui.painter().circle_filled(d.center(), 3.0, TEXT_PRIMARY);
+                        ui.painter().circle_filled(d.center(), 3.0, th.ok);
                     }
 
                     let arrow = if has_subs {
@@ -2588,7 +2516,7 @@ fn render_day_apps_list(
                         ui,
                         &display_title,
                         FontId::new(13.0, FontFamily::Proportional),
-                        TEXT_PRIMARY,
+                        th.text,
                         max_name_w,
                         if has_subs { Sense::click() } else { Sense::hover() },
                     );
@@ -2620,10 +2548,10 @@ fn render_day_apps_list(
                     let cat_btn = ui
                         .add(
                             egui::Button::new(
-                                RichText::new(cat.label(lang)).size(10.0).color(TEXT_SECONDARY),
+                                RichText::new(cat.label(lang)).size(10.0).color(th.muted),
                             )
-                            .fill(BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .fill(th.elevated)
+                            .stroke(Stroke::new(1.0_f32, th.border))
                             .rounding(Rounding::same(4.0))
                             .min_size(Vec2::new(0.0, 18.0)),
                         )
@@ -2650,7 +2578,7 @@ fn render_day_apps_list(
                         let hide_btn = ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("×").size(12.0).color(TEXT_MUTED),
+                                    RichText::new("×").size(12.0).color(th.muted),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
@@ -2664,13 +2592,13 @@ fn render_day_apps_list(
                         ui.label(
                             RichText::new(format!("{:>3}%", pct))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(format_duration_precise(app.seconds, lang))
                                 .font(FontId::new(12.5, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY),
+                                .color(th.text),
                         );
                     });
                 });
@@ -2679,12 +2607,12 @@ fn render_day_apps_list(
                 let avail = ui.available_width();
                 let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 4.0), Sense::hover());
                 ui.painter()
-                    .rect_filled(bar_rect, Rounding::same(2.0), BAR_EMPTY);
+                    .rect_filled(bar_rect, Rounding::same(2.0), th.elevated);
                 let frac = (app.seconds as f32 / max_secs as f32).clamp(0.015, 1.0);
                 let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(avail * frac, 4.0));
-                let [r, g, b] = cat.shade();
+                let [r, g, b] = cat.shade(th.is_dark);
                 ui.painter()
-                    .rect_filled(fill_rect, Rounding::same(2.0), Color32::from_rgb(r, g, b));
+                    .rect_filled(fill_rect, Rounding::same(2.0), Color32::from_rgba_unmultiplied(r, g, b, 255));
 
                 if is_expanded && has_subs {
                     ui.add_space(8.0);
@@ -2699,7 +2627,7 @@ fn render_day_apps_list(
                                 ui,
                                 &sub_disp,
                                 FontId::new(11.5, FontFamily::Proportional),
-                                TEXT_SECONDARY,
+                                th.muted,
                                 sub_max_w,
                                 Sense::hover(),
                             )
@@ -2708,7 +2636,7 @@ fn render_day_apps_list(
                                 ui.label(
                                     RichText::new(format_duration_precise(sub_secs, lang))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(th.muted),
                                 );
                             });
                         });
@@ -2719,6 +2647,7 @@ fn render_day_apps_list(
 }
 
 fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
+    let th = active_tokens(ui.ctx());
     let today = Local::now().date_naive();
     let weeks = 16usize;
     let weekday_from_mon = today.weekday().num_days_from_monday() as i64;
@@ -2755,7 +2684,7 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
                 egui::Align2::LEFT_CENTER,
                 day_labels[row],
                 FontId::new(10.0, FontFamily::Monospace),
-                TEXT_MUTED,
+                th.muted,
             );
         }
     }
@@ -2768,11 +2697,8 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
             let cell_rect = Rect::from_min_size(egui::pos2(x, y), Vec2::splat(cell));
 
             if date > today {
-                ui.painter().rect_filled(
-                    cell_rect,
-                    Rounding::same(3.0),
-                    Color32::from_rgb(16, 16, 19),
-                );
+                ui.painter()
+                    .rect_filled(cell_rect, Rounding::same(3.0), th.bg);
                 continue;
             }
 
@@ -2785,15 +2711,15 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
             let frac = (secs as f32 / max_secs as f32).clamp(0.0, 1.0);
 
             let col = if secs < 60 {
-                BAR_EMPTY
+                th.elevated
             } else if frac < 0.25 {
-                Color32::from_rgb(65, 65, 72)
+                lerp_color(th.elevated, th.accent, 0.25)
             } else if frac < 0.5 {
-                Color32::from_rgb(115, 115, 124)
+                lerp_color(th.elevated, th.accent, 0.50)
             } else if frac < 0.75 {
-                Color32::from_rgb(180, 180, 188)
+                lerp_color(th.elevated, th.accent, 0.75)
             } else {
-                TEXT_PRIMARY
+                th.accent
             };
 
             let resp = ui.interact(cell_rect, egui::Id::new(("hm", w, d)), Sense::hover());
@@ -2802,7 +2728,7 @@ fn render_heatmap(ui: &mut egui::Ui, data: &TrackerData, lang: Lang) {
                 ui.painter().rect_stroke(
                     cell_rect,
                     Rounding::same(3.0),
-                    Stroke::new(1.0_f32, TEXT_PRIMARY),
+                    Stroke::new(1.0_f32, th.text),
                 );
             }
 

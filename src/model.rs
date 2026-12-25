@@ -36,14 +36,25 @@ impl Category {
         }
     }
 
-    pub fn shade(&self) -> [u8; 3] {
-        match self {
-            Category::Games => [250, 250, 250],   // Pure white (#FAFAFA)
-            Category::Dev => [212, 212, 216],     // Zinc 300 (#D4D4D8)
-            Category::Browser => [161, 161, 170], // Zinc 400 (#A1A1AA)
-            Category::Social => [113, 113, 122],  // Zinc 500 (#71717A)
-            Category::Media => [82, 82, 91],      // Zinc 600 (#52525B)
-            Category::System => [56, 56, 63],     // Zinc 700 (#38383F)
+    pub fn shade(&self, is_dark: bool) -> [u8; 3] {
+        if is_dark {
+            match self {
+                Category::Games => [237, 237, 237],   // #EDEDED
+                Category::Dev => [196, 196, 196],     // #C4C4C4
+                Category::Browser => [154, 154, 154], // #9A9A9A
+                Category::Social => [118, 118, 118],  // #767676
+                Category::Media => [88, 88, 88],      // #585858
+                Category::System => [64, 64, 64],     // #404040
+            }
+        } else {
+            match self {
+                Category::Games => [23, 23, 23],      // #171717
+                Category::Dev => [62, 62, 62],        // #3E3E3E
+                Category::Browser => [98, 98, 98],    // #626262
+                Category::Social => [132, 132, 132],  // #848484
+                Category::Media => [164, 164, 164],   // #A4A4A4
+                Category::System => [194, 194, 194],  // #C2C2C2
+            }
         }
     }
 }
@@ -241,17 +252,12 @@ impl TrackerData {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = Self::data_dir();
         let final_path = Self::data_file();
         if self.load_failed && final_path.exists() {
             return Err("Existing data.json could not be loaded; refusing to overwrite".to_string());
         }
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let tmp_path = dir.join("data.json.tmp");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
-        Ok(())
+        mono_core::win::atomic_write(&final_path, json.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn export_csv(&self) -> Result<PathBuf, String> {
@@ -261,7 +267,8 @@ impl TrackerData {
             "monotrack_export_{}.csv",
             Local::now().format("%Y-%m-%d_%H%M")
         ));
-        let mut out = String::from("date,exe,app_name,category,seconds,minutes\n");
+        // UTF-8 BOM ensures Excel opens Cyrillic app/category names without mojibake.
+        let mut out = String::from("\u{feff}date,exe,app_name,category,seconds,minutes\n");
         for (date, day) in &self.days {
             for (exe, entry) in &day.apps {
                 if self.settings.ignored_apps.contains(exe) {
@@ -281,7 +288,7 @@ impl TrackerData {
                 ));
             }
         }
-        fs::write(&out_path, out).map_err(|e| e.to_string())?;
+        mono_core::win::atomic_write(&out_path, out.as_bytes()).map_err(|e| e.to_string())?;
         Ok(out_path)
     }
 
@@ -498,7 +505,14 @@ pub fn friendly_app_name(exe: &str, title: &str) -> String {
         "happ.exe" => "Happ VPN".into(),
         "windhawk.exe" => "Windhawk".into(),
         "nitrosense.exe" => "NitroSense".into(),
-        "monotrack.exe" => "monotrack".into(),
+        "monohub.exe" => "mono.".into(),
+        "monobar.exe" => "mono.bar".into(),
+        "monomix.exe" => "mono.mix".into(),
+        "monotrack.exe" => "mono.track".into(),
+        "monoled.exe" => "mono.led".into(),
+        "monovpn.exe" => "mono.vpn".into(),
+        "monocap.exe" => "mono.cap".into(),
+        "monopress.exe" => "mono.press".into(),
         "applicationframehost.exe" => {
             if !title.is_empty() {
                 title.to_string()
@@ -733,4 +747,57 @@ pub fn format_duration_precise(secs: u64, lang: Lang) -> String {
 
 pub fn format_minute_of_day(min: u16) -> String {
     format!("{:02}:{:02}", min / 60, min % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_csv_escape_handles_commas_quotes_newlines_and_cyrillic() {
+        assert_eq!(csv_escape("simple"), "simple");
+        assert_eq!(csv_escape("Проводник"), "Проводник");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_escape("line1\nline2"), "\"line1\nline2\"");
+    }
+
+    #[test]
+    fn test_category_shade_differs_between_dark_and_light() {
+        // Games is brightest in dark mode and darkest in light mode so bars never disappear
+        assert!(Category::Games.shade(true)[0] > 200);
+        assert!(Category::Games.shade(false)[0] < 50);
+    }
+
+    #[test]
+    fn test_friendly_names_mono_suite() {
+        assert_eq!(friendly_app_name("monotrack.exe", ""), "mono.track");
+        assert_eq!(friendly_app_name("monohub.exe", ""), "mono.");
+        assert_eq!(friendly_app_name("monomix.exe", ""), "mono.mix");
+    }
+
+    #[test]
+    fn test_visible_total_excludes_ignored() {
+        let mut day = DayStats::default();
+        day.apps.insert(
+            "code.exe".into(),
+            AppEntry {
+                display_name: "VS Code".into(),
+                category: Some(Category::Dev),
+                seconds: 120,
+                sub_activities: BTreeMap::new(),
+            },
+        );
+        day.apps.insert(
+            "searchhost.exe".into(),
+            AppEntry {
+                display_name: "SearchHost".into(),
+                category: Some(Category::System),
+                seconds: 45,
+                sub_activities: BTreeMap::new(),
+            },
+        );
+        let ignored: BTreeSet<String> = ["searchhost.exe".to_string()].into_iter().collect();
+        assert_eq!(day.visible_total_seconds(&ignored), 120);
+    }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
@@ -17,9 +17,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub use mono_core::win::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_window_visible, park_hwnd_offscreen,
-    position_hwnd_on_cursor_monitor, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard,
-    wake_hidden_hwnd,
+    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, show_hwnd_on_cursor_monitor,
+    spawn_hidden_poll_guard, wake_hidden_hwnd,
 };
 
 #[derive(Debug, Clone)]
@@ -132,16 +132,16 @@ pub fn get_idle_seconds() -> u64 {
 pub struct AudioChecker {
     meter: Option<IAudioMeterInformation>,
     last_refresh: Instant,
+    co_initialized: bool,
 }
 
 impl AudioChecker {
     pub fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let co_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
         let mut checker = Self {
             meter: None,
             last_refresh: Instant::now(),
+            co_initialized,
         };
         checker.refresh_device();
         checker
@@ -179,6 +179,18 @@ impl AudioChecker {
             }
         }
         false
+    }
+}
+
+impl Drop for AudioChecker {
+    fn drop(&mut self) {
+        // Release COM interface before CoUninitialize.
+        self.meter = None;
+        if self.co_initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
     }
 }
 

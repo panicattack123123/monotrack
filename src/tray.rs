@@ -6,7 +6,9 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::i18n::Lang;
-use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, wake_hidden_hwnd};
+use crate::win_api::{
+    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible, wake_hidden_hwnd,
+};
 
 pub enum TrayAction {
     TogglePause,
@@ -32,7 +34,7 @@ impl AppTray {
         lang: Lang,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_open = MenuItem::new(lang.pick("Открыть monotrack", "Open monotrack"), true, None);
+        let item_open = MenuItem::new(lang.pick("Открыть mono.track", "Open mono.track"), true, None);
         let item_pause = MenuItem::new(
             lang.pick("Пауза / Продолжить", "Pause / Resume"),
             true,
@@ -53,13 +55,17 @@ impl AppTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
-        let rgba = include_bytes!("../assets/icon_32.rgba").to_vec();
-        let icon = Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())?;
+        let (rgba, dim) = if get_system_dpi() <= 96 {
+            (include_bytes!("../assets/icon_16.rgba").to_vec(), 16u32)
+        } else {
+            (include_bytes!("../assets/icon_32.rgba").to_vec(), 32u32)
+        };
+        let icon = Icon::from_rgba(rgba, dim, dim).map_err(|e| e.to_string())?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(lang.pick(
-                "monotrack — трекер времени",
-                "monotrack — screen-time tracker",
+                "mono.track — трекер времени",
+                "mono.track — screen-time tracker",
             ))
             .with_icon(icon)
             .build()
@@ -137,15 +143,15 @@ impl AppTray {
 
     pub fn set_lang(&self, lang: Lang) {
         self.item_open
-            .set_text(lang.pick("Открыть monotrack", "Open monotrack"));
+            .set_text(lang.pick("Открыть mono.track", "Open mono.track"));
         self.item_pause
             .set_text(lang.pick("Пауза / Продолжить", "Pause / Resume"));
         self.item_folder
             .set_text(lang.pick("Папка данных", "Data folder"));
         self.item_quit.set_text(lang.pick("Выход", "Quit"));
         let _ = self.tray.set_tooltip(Some(lang.pick(
-            "monotrack — трекер времени",
-            "monotrack — screen-time tracker",
+            "mono.track — трекер времени",
+            "mono.track — screen-time tracker",
         )));
     }
 

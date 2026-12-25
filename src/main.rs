@@ -37,7 +37,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("monotrack")
+            .with_title("mono.track")
             .with_icon(app_icon)
             .with_inner_size([900.0, 640.0])
             .with_min_inner_size([780.0, 520.0])
@@ -48,7 +48,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "monotrack",
+        "mono.track",
         options,
         Box::new(move |cc| Ok(Box::new(MonotrackApp::new(cc, shared, guard, start_minimized)))),
     )
