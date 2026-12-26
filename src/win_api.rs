@@ -12,14 +12,13 @@ use windows_sys::Win32::System::Threading::{
     OpenMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
 pub use mono_core::win::{
-    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible,
-    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, show_hwnd_on_cursor_monitor,
-    spawn_hidden_poll_guard, wake_hidden_hwnd,
+    apply_dwm_style_for_theme, get_system_dpi, hide_hwnd, hide_window_and_restore_focus,
+    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, query_fullscreen_state,
+    resolve_real_window_pid, show_window_fullscreen_aware, wake_hidden_hwnd, MonitorTarget,
+    RevealOptions, WindowAnchor,
 };
 
 #[derive(Debug, Clone)]
@@ -56,13 +55,74 @@ impl SingleInstanceGuard {
         mono_core::win::SingleInstanceGuard::acquire(MUTEX_NAME, SHOW_EVENT_NAME).map(Self)
     }
 
-    /// Blocking wait (with timeout in ms): returns true if another instance asked us to show the window.
-    pub fn wait_show_requested(&self, timeout_ms: u32) -> bool {
-        self.0.wait_show_requested(timeout_ms)
+    pub fn wait_show_until_stopped(&self) -> bool {
+        self.0.wait_show_until_stopped()
+    }
+
+    pub fn signal_waiter(&self) {
+        self.0.signal_waiter();
+    }
+}
+
+/// Handle-less PID -> image basename lookup via `NtQuerySystemInformation(SystemProcessIdInformation)`.
+/// Works even when kernel anti-cheats (`ObRegisterCallbacks`) or PPL strip `OpenProcess` access.
+fn query_exe_name_without_handle(pid: u32) -> Option<String> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct SystemProcessIdInfo {
+        process_id: usize,
+        image_name: UnicodeString,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut core::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+    let mut buf = vec![0u16; 1024];
+    let mut info = SystemProcessIdInfo {
+        process_id: pid as usize,
+        image_name: UnicodeString {
+            length: 0,
+            maximum_length: (buf.len() * 2) as u16,
+            buffer: buf.as_mut_ptr(),
+        },
+    };
+    let mut ret_len: u32 = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<SystemProcessIdInfo>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status < 0 || info.image_name.length == 0 {
+        return None;
+    }
+    let units = (info.image_name.length as usize / 2).min(buf.len());
+    let full = String::from_utf16_lossy(&buf[..units]);
+    let base = full.rsplit(['\\', '/']).next()?.trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_lowercase())
     }
 }
 
 /// Get the currently focused window's process exe name and window title.
+/// Unwraps UWP `ApplicationFrameWindow` hosts and falls back to handle-less NT query / title
+/// when anti-cheat or PPL processes block `OpenProcess`.
 pub fn get_foreground_info() -> Option<ForegroundInfo> {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -78,32 +138,50 @@ pub fn get_foreground_info() -> Option<ForegroundInfo> {
             String::new()
         };
 
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
-        }
+        let pid = resolve_real_window_pid(hwnd as isize)?;
 
+        let mut exe_name: Option<String> = None;
         let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc_handle.is_null() {
-            return None;
+        if !proc_handle.is_null() {
+            let mut path_buf = [0u16; 1024];
+            let mut size = path_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut size);
+            CloseHandle(proc_handle);
+            if ok != 0 && size > 0 {
+                let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+                exe_name = Path::new(&full_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase());
+            }
         }
 
-        let mut path_buf = [0u16; 1024];
-        let mut size = path_buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut size);
-        CloseHandle(proc_handle);
-
-        if ok == 0 || size == 0 {
-            return None;
+        if exe_name.is_none() {
+            exe_name = query_exe_name_without_handle(pid);
         }
 
-        let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
-        let exe_name = Path::new(&full_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown.exe")
-            .to_lowercase();
+        let exe_name = match exe_name {
+            Some(name) if !name.is_empty() => name,
+            _ => {
+                // Final fallback for hardened protected fullscreen windows: preserve title instead of losing playtime.
+                let trimmed = window_title.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let slug: String = trimmed
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
+                    .take(40)
+                    .collect::<String>()
+                    .trim()
+                    .to_lowercase()
+                    .replace(' ', "_");
+                if slug.is_empty() {
+                    return None;
+                }
+                format!("{}.protected", slug)
+            }
+        };
 
         Some(ForegroundInfo {
             exe_name,

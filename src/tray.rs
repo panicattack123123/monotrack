@@ -6,11 +6,10 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::i18n::Lang;
-use crate::win_api::{
-    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible, wake_hidden_hwnd,
-};
+use crate::win_api::{get_system_dpi, wake_hidden_hwnd};
 
 pub enum TrayAction {
+    ToggleWindow,
     TogglePause,
     OpenDataFolder,
     Quit,
@@ -73,10 +72,9 @@ impl AppTray {
 
         let (tx, rx) = mpsc::channel::<TrayAction>();
 
-        // Left-click tray icon: hide if open & focused, otherwise request clean 1-frame reveal
+        // Left-click tray icon: dispatch ToggleWindow to UI thread (avoids WM_LBUTTONUP fg race & cross-thread ShowWindow)
         let ctx_icon = ctx.clone();
-        let vis_icon = visible_flag.clone();
-        let req_icon = show_requested.clone();
+        let tx_icon = tx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -84,17 +82,9 @@ impl AppTray {
                 ..
             } = event
             {
-                let fg = get_foreground_hwnd();
-                let open_and_focused = is_window_visible(hwnd) && fg == hwnd;
-                if open_and_focused {
-                    vis_icon.store(false, Ordering::Relaxed);
-                    hide_hwnd(hwnd);
-                } else {
-                    req_icon.store(true, Ordering::Relaxed);
-                    vis_icon.store(true, Ordering::Relaxed);
-                    wake_hidden_hwnd(hwnd);
-                    ctx_icon.request_repaint();
-                }
+                let _ = tx_icon.send(TrayAction::ToggleWindow);
+                wake_hidden_hwnd(hwnd);
+                ctx_icon.request_repaint();
             }
         }));
 

@@ -21,9 +21,10 @@ use crate::model::{
 use crate::tracker::SharedState;
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style_for_theme, hide_hwnd, is_autostart_enabled, is_window_visible,
-    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
+    apply_dwm_style_for_theme, hide_hwnd, hide_window_and_restore_focus, is_autostart_enabled,
+    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
+    show_window_fullscreen_aware, wake_hidden_hwnd, MonitorTarget, RevealOptions,
+    SingleInstanceGuard, WindowAnchor,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -82,6 +83,8 @@ pub struct MonotrackApp {
     was_visible: bool,
     pending_reveal: bool,
     repaint_burst: u8,
+    prev_fg_hwnd: isize,
+    temp_topmost: bool,
     // Today tab day navigation (0 = today, 1 = yesterday, ...)
     day_offset: u64,
     // Apps tab state
@@ -169,7 +172,7 @@ impl MonotrackApp {
         let autostart_cached = is_autostart_enabled();
 
         let guard = Arc::new(instance_guard);
-        // Background thread that wakes UI for a clean 1-frame reveal when another instance launches
+        // Zero-wakeup single-instance watcher (INFINITE wait)
         {
             let g = guard.clone();
             let ctx = cc.egui_ctx.clone();
@@ -177,28 +180,17 @@ impl MonotrackApp {
             let vis = visible.clone();
             let req = show_requested.clone();
             std::thread::spawn(move || {
-                while !st.stop.load(Ordering::Relaxed) {
-                    if g.wait_show_requested(150) {
-                        req.store(true, Ordering::Relaxed);
-                        vis.store(true, Ordering::Relaxed);
-                        wake_hidden_hwnd(hwnd);
-                        ctx.request_repaint();
+                while g.wait_show_until_stopped() {
+                    if st.stop.load(Ordering::Relaxed) {
+                        break;
                     }
+                    req.store(true, Ordering::Relaxed);
+                    vis.store(true, Ordering::Relaxed);
+                    wake_hidden_hwnd(hwnd);
+                    ctx.request_repaint();
                 }
             });
         }
-
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let v = visible.clone();
-                move || v.load(Ordering::Relaxed)
-            },
-            {
-                let st = state.clone();
-                move || st.stop.load(Ordering::Relaxed)
-            },
-        );
 
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
@@ -229,6 +221,8 @@ impl MonotrackApp {
             was_visible: !start_minimized,
             pending_reveal: false,
             repaint_burst: if start_minimized { 0 } else { 2 },
+            prev_fg_hwnd: 0,
+            temp_topmost: false,
             day_offset: 0,
             apps_period: AppsPeriod::Today,
             apps_search: String::new(),
@@ -263,6 +257,31 @@ impl MonotrackApp {
         self.theme.poll(ctx, self.hwnd);
     }
 
+    fn reveal_now(&mut self, ctx: &egui::Context) {
+        self.sync_theme(ctx);
+        let out = show_window_fullscreen_aware(
+            self.hwnd,
+            RevealOptions {
+                width_logical: 900.0,
+                height_logical: 640.0,
+                anchor: WindowAnchor::Center,
+                monitor: MonitorTarget::Cursor,
+                always_topmost: false,
+                toolwindow: false,
+            },
+        );
+        if out.prev_fg_hwnd != 0 {
+            self.prev_fg_hwnd = out.prev_fg_hwnd;
+        }
+        self.temp_topmost = out.topmost_applied;
+        apply_dwm_style_for_theme(
+            self.hwnd,
+            self.theme.tokens.is_dark,
+            self.theme.tokens.border_colorref(),
+        );
+        self.dwm_applied = true;
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.visible.store(show, Ordering::Relaxed);
         if show {
@@ -271,11 +290,10 @@ impl MonotrackApp {
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.dwm_applied = false;
+                wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 2;
                 ctx.request_repaint();
             }
@@ -283,7 +301,9 @@ impl MonotrackApp {
             self.was_visible = false;
             self.pending_reveal = false;
             self.repaint_burst = 0;
-            hide_hwnd(self.hwnd);
+            let prev = std::mem::take(&mut self.prev_fg_hwnd);
+            let drop_tm = std::mem::take(&mut self.temp_topmost);
+            hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
         }
     }
 
@@ -320,6 +340,10 @@ impl MonotrackApp {
 
         for action in actions {
             match action {
+                TrayAction::ToggleWindow => {
+                    let currently_open = self.was_visible && is_window_visible(self.hwnd);
+                    self.set_visible(ctx, !currently_open);
+                }
                 TrayAction::TogglePause => {
                     let prev = self.state.paused.load(Ordering::Relaxed);
                     self.state.paused.store(!prev, Ordering::Relaxed);
@@ -332,6 +356,7 @@ impl MonotrackApp {
                 TrayAction::Quit => {
                     self.force_quit = true;
                     self.state.stop.store(true, Ordering::Relaxed);
+                    self._instance_guard.signal_waiter();
                     self.state.save_now();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -440,10 +465,7 @@ impl eframe::App for MonotrackApp {
                     self.dwm_applied = false;
                 } else {
                     self.was_visible = true;
-                    self.sync_theme(ctx);
-                    show_hwnd_on_cursor_monitor(self.hwnd, false);
-                    apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
-                    self.dwm_applied = true;
+                    self.reveal_now(ctx);
                     self.repaint_burst = 2;
                 }
             } else if is_vis && !self.was_visible {
@@ -452,42 +474,36 @@ impl eframe::App for MonotrackApp {
                 self.pending_reveal = true;
                 self.dwm_applied = false;
             } else if !is_vis && self.was_visible {
-                self.was_visible = false;
-                self.pending_reveal = false;
-                self.repaint_burst = 0;
-                hide_hwnd(self.hwnd);
+                self.set_visible(ctx, false);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
-                self.sync_theme(ctx);
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 3;
             }
         }
 
-        // eframe 0.29 always calls window.set_visible(true) right after Frame 0.
-        // Always paint full UI on Frame 0 (even when --minimized, parked offscreen) so
-        // the GL swapchain is immediately valid and never solid black.
+        // Frame 0 renders once offscreen (with active=false when --minimized); Frame 1 hides via hide_hwnd
+        // so winit's internal VISIBLE flag stays synced (prevents taskbar-minimize vanish bug).
         let mut force_render_frame = false;
         if self.startup_stage == 0 {
             force_render_frame = true;
+            self.startup_stage = 1;
             if self.hide_after_first_frame {
-                self.startup_stage = 2;
-                self.hide_after_first_frame = false;
                 self.was_visible = false;
                 self.visible.store(false, Ordering::Relaxed);
                 is_vis = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            } else {
-                self.startup_stage = 1;
-                ctx.request_repaint();
             }
+            ctx.request_repaint();
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
-            show_hwnd_on_cursor_monitor(self.hwnd, false);
-            apply_dwm_style_for_theme(self.hwnd, self.theme.tokens.is_dark, self.theme.tokens.border_colorref());
-            self.dwm_applied = true;
+            if self.hide_after_first_frame {
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.visible.store(false, Ordering::Relaxed);
+                hide_hwnd(self.hwnd);
+                return;
+            }
+            self.reveal_now(ctx);
             self.was_visible = true;
             self.repaint_burst = 2;
         }

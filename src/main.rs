@@ -16,6 +16,7 @@ use win_api::SingleInstanceGuard;
 
 fn main() -> eframe::Result<()> {
     mono_core::updater::cleanup_old_update_files();
+    mono_core::win::enable_per_monitor_dpi();
 
     // Prevent duplicate instances; if already running, signals the running instance to reveal its window!
     let guard = match SingleInstanceGuard::acquire() {
@@ -43,6 +44,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([780.0, 520.0])
             .with_decorations(false)
             .with_transparent(false)
+            .with_active(!start_minimized)
             .with_visible(false),
         ..Default::default()
     };

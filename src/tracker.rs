@@ -4,10 +4,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::model::{
-    classify_app, extract_browser_site, friendly_app_name, is_browser, is_media_app, LiveSnapshot,
-    LiveStatus, TrackerData,
+    classify_app, extract_browser_site, friendly_app_name, is_browser, is_media_app, Category,
+    LiveSnapshot, LiveStatus, TrackerData,
 };
-use crate::win_api::{get_foreground_info, get_idle_seconds, AudioChecker};
+use crate::win_api::{
+    get_foreground_info, get_idle_seconds, query_fullscreen_state, AudioChecker,
+};
 
 pub struct SharedState {
     pub data: Mutex<TrackerData>,
@@ -109,9 +111,15 @@ pub fn spawn_tracker(state: Arc<SharedState>) {
             };
 
             let is_idle = idle_secs >= afk_timeout;
-            let media_active = media_bypass && (audio_playing || is_media_app(&exe, &title));
+            let in_fullscreen = !is_ignored_proc && query_fullscreen_state(0).is_fullscreen();
+            // Fullscreen game with active audio (e.g. played on a gamepad, which GetLastInputInfo ignores)
+            // stays classified as Active instead of dropping to AFK or mislabeling as WatchingMedia.
+            let gamepad_fullscreen_game =
+                in_fullscreen && audio_playing && category == Category::Games;
+            let media_active =
+                media_bypass && (audio_playing || is_media_app(&exe, &title) || in_fullscreen);
 
-            if is_idle && !media_active {
+            if is_idle && !media_active && !gamepad_fullscreen_game {
                 current_session_secs = 0;
                 if let Ok(mut live) = state.live.lock() {
                     live.status = LiveStatus::Afk;
@@ -125,7 +133,7 @@ pub fn spawn_tracker(state: Arc<SharedState>) {
                 }
             } else {
                 current_session_secs += 1;
-                let status = if is_idle && media_active {
+                let status = if is_idle && !gamepad_fullscreen_game && media_active {
                     LiveStatus::WatchingMedia
                 } else {
                     LiveStatus::Active
