@@ -69,6 +69,8 @@ pub struct MonotrackApp {
     state: Arc<SharedState>,
     _instance_guard: Arc<SingleInstanceGuard>,
     _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    _tray_sync_watcher: Option<mono_core::win::ChildTraySyncWatcher>,
+    tray_sync_dirty: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     tray: Option<AppTray>,
     updater: UpdaterHandle,
@@ -132,7 +134,8 @@ impl MonotrackApp {
             .lock()
             .map(|d| d.settings.lang)
             .unwrap_or_default();
-        let tray = if crate::win_api::should_hide_tray() {
+        let initial_hide_tray = crate::win_api::should_hide_tray();
+        let tray = if initial_hide_tray {
             None
         } else {
             AppTray::new(
@@ -144,6 +147,16 @@ impl MonotrackApp {
             )
             .ok()
         };
+        let tray_sync_dirty = Arc::new(AtomicBool::new(false));
+        let _tray_sync_watcher = mono_core::win::ChildTraySyncWatcher::spawn(initial_hide_tray, {
+            let dirty = tray_sync_dirty.clone();
+            let ctx_t = cc.egui_ctx.clone();
+            move |_hide| {
+                dirty.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_t.request_repaint();
+            }
+        });
 
         let updater = {
             let st_en = state.clone();
@@ -207,6 +220,8 @@ impl MonotrackApp {
             state,
             _instance_guard: guard,
             _shutdown_listener,
+            _tray_sync_watcher,
+            tray_sync_dirty,
             shutdown_requested,
             tray,
             updater,
@@ -308,7 +323,8 @@ impl MonotrackApp {
     }
 
     fn handle_tray_and_signals(&mut self, ctx: &egui::Context) {
-        if self.last_hide_tray_check.elapsed() >= Duration::from_millis(1500) {
+        let tray_dirty = self.tray_sync_dirty.swap(false, Ordering::AcqRel);
+        if tray_dirty || self.last_hide_tray_check.elapsed() >= Duration::from_millis(1500) {
             self.last_hide_tray_check = Instant::now();
             if crate::win_api::should_hide_tray() {
                 if self.tray.is_some() {
