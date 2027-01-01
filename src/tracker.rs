@@ -30,11 +30,15 @@ impl SharedState {
         })
     }
 
-    pub fn save_now(&self) {
-        if let Ok(data) = self.data.lock() {
-            let _ = data.save();
-            self.dirty.store(false, Ordering::Relaxed);
-        }
+    pub fn save_now(&self) -> Result<(), String> {
+        self.save_with(TrackerData::save)
+    }
+
+    fn save_with(&self, save: impl FnOnce(&TrackerData) -> Result<(), String>) -> Result<(), String> {
+        let data = self.data.lock().map_err(|_| "Tracker data lock failed".to_string())?;
+        let result = save(&data);
+        self.dirty.store(result.is_err(), Ordering::Relaxed);
+        result
     }
 }
 
@@ -66,6 +70,11 @@ pub fn spawn_tracker(state: Arc<SharedState>) {
             if wall_jump || mono_jump {
                 current_session_secs = 0;
                 audio.refresh_device();
+            }
+
+            if last_save.elapsed() >= Duration::from_secs(30) && state.dirty.load(Ordering::Relaxed) {
+                let _ = state.save_now();
+                last_save = Instant::now();
             }
 
             if state.paused.load(Ordering::Relaxed) {
@@ -165,14 +174,23 @@ pub fn spawn_tracker(state: Arc<SharedState>) {
                 }
             }
 
-            if last_save.elapsed() >= Duration::from_secs(30)
-                && state.dirty.load(Ordering::Relaxed)
-            {
-                state.save_now();
-                last_save = Instant::now();
-            }
         }
 
-        state.save_now();
+        let _ = state.save_now();
     });
+}
+
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn failed_write_keeps_dirty_and_reports_error() {
+        let state = SharedState::new(TrackerData::default());
+        state.dirty.store(true, Ordering::Relaxed);
+        assert!(state.save_with(|_| Err("disk write failed".into())).is_err());
+        assert!(state.dirty.load(Ordering::Relaxed));
+        assert!(state.save_with(|_| Ok(())).is_ok());
+        assert!(!state.dirty.load(Ordering::Relaxed));
+    }
 }

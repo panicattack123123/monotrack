@@ -373,7 +373,7 @@ impl MonotrackApp {
                     self.force_quit = true;
                     self.state.stop.store(true, Ordering::Relaxed);
                     self._instance_guard.signal_waiter();
-                    self.state.save_now();
+                    let _ = self.state.save_now();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -453,7 +453,7 @@ impl eframe::App for MonotrackApp {
         if self.shutdown_requested.swap(false, Ordering::SeqCst) {
             self.force_quit = true;
             self.state.stop.store(true, Ordering::Relaxed);
-            self.state.save_now();
+            let _ = self.state.save_now();
             self.tray = None;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -603,7 +603,7 @@ impl eframe::App for MonotrackApp {
         if restart_for_update {
             self.force_quit = true;
             self.state.stop.store(true, Ordering::Relaxed);
-            self.state.save_now();
+            let _ = self.state.save_now();
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -1425,7 +1425,7 @@ impl MonotrackApp {
                     }
                 }
             }
-            self.state.save_now();
+            let _ = self.state.save_now();
             self.show_toast(format!(
                 "{} → {}",
                 lang.pick("Категория изменена", "Category updated"),
@@ -1436,7 +1436,7 @@ impl MonotrackApp {
             if let Ok(mut data) = self.state.data.lock() {
                 data.settings.ignored_apps.insert(exe.clone());
             }
-            self.state.save_now();
+            let _ = self.state.save_now();
             self.show_toast(format!(
                 "{}: {} ({})",
                 lang.pick("Скрыто", "Hidden"),
@@ -1970,7 +1970,7 @@ impl MonotrackApp {
         }
 
         if changed {
-            self.state.save_now();
+            let _ = self.state.save_now();
         }
 
         ui.add_space(14.0);
@@ -2082,7 +2082,7 @@ impl MonotrackApp {
                 if let Ok(mut data) = self.state.data.lock() {
                     data.settings.check_updates = check_upd;
                 }
-                self.state.save_now();
+                let _ = self.state.save_now();
             }
 
             ui.add_space(14.0);
@@ -2115,8 +2115,10 @@ impl MonotrackApp {
                 }
 
                 if mono_button(ui, lang.pick("Сохранить сейчас", "Save now")).clicked() {
-                    self.state.save_now();
-                    self.show_toast(lang.pick("Данные сохранены на диск", "Data saved to disk"));
+                    match self.state.save_now() {
+                        Ok(()) => self.show_toast(lang.pick("Данные сохранены на диск", "Data saved to disk")),
+                        Err(e) => self.show_toast(format!("{}: {}", lang.pick("Ошибка сохранения", "Save failed"), e)),
+                    }
                 }
             });
 
